@@ -1,0 +1,79 @@
+<svg xmlns='http://www.w3.org/2000/svg' width='1280' height='720' viewBox='0 0 1280 720' lang='ja' aria-labelledby='title'><title id='title'>Miruba Tokyo board design with synthetic quotes</title><style>text{font-family:Arial,"Hiragino Sans","Noto Sans CJK JP",sans-serif;font-variant-numeric:tabular-nums}</style><defs><linearGradient id='fade' x1='0' y1='0' x2='0' y2='1'><stop offset='0%' stop-color='#75caff' stop-opacity='.24'/><stop offset='100%' stop-color='#75caff' stop-opacity='.01'/></linearGradient></defs>
+<rect x='0' y='0' width='1280' height='720' rx='0' fill='#091523'/>
+<text x='24' y='50' font-size='40' font-weight='700' fill='#f0f5ff' text-anchor='start'>10:15:00</text>
+<text x='198' y='48' font-size='19' font-weight='500' fill='#a4b6cc' text-anchor='start'>JST</text>
+<rect x='256' y='21' width='95' height='37' rx='8' fill='#f9c775'/>
+<text x='303' y='47' font-size='20' font-weight='700' fill='#091523' text-anchor='middle'>DEMO</text>
+<text x='389' y='48' font-size='24' font-weight='700' fill='#64e4b6' text-anchor='start'>東京  取引中</text>
+<text x='576' y='48' font-size='23' font-weight='500' fill='#a4b6cc' text-anchor='start'>米国  23:30 開始</text>
+<rect x='888' y='0' width='368' height='80' rx='10' fill='#102337'/>
+<text x='908' y='34' font-size='20' font-weight='600' fill='#a4b6cc' text-anchor='start'>USD/JPY</text>
+<text x='908' y='61' font-size='17' font-weight='500' fill='#a4b6cc' text-anchor='start'>遅延  10:14</text>
+<text x='1108' y='51' font-size='31' font-weight='700' fill='#f0f5ff' text-anchor='end'>159.04</text>
+<text x='1234' y='50' font-size='26' font-weight='700' fill='#64e4b6' text-anchor='end'>+0.90%</text>
+<rect x='24' y='96' width='704' height='520' rx='20' fill='#122338'/>
+<text x='52' y='153' font-size='40' font-weight='700' fill='#f0f5ff' text-anchor='start'>日経平均</text>
+<text x='240' y='151' font-size='22' font-weight='600' fill='#a4b6cc' text-anchor='start'>N225</text>
+<rect x='540' y='108' width='172' height='64' rx='12' fill='#1d334a'/>
+<text x='626' y='149' font-size='23' font-weight='600' fill='#f0f5ff' text-anchor='middle'>固定</text>
+<text x='48' y='271' font-size='104' font-weight='700' fill='#f0f5ff' text-anchor='start'>52,364.00</text>
+<text x='54' y='327' font-size='38' font-weight='700' fill='#64e4b6' text-anchor='start'>+156.00    +0.30%</text>
+<text x='703' y='323' font-size='21' font-weight='500' fill='#a4b6cc' text-anchor='end'>遅延   12/11 10:00 JST</text>
+<rect x='52' y='353' width='648' height='1' rx='0' fill='#2b425b'/>
+<text x='52' y='391' font-size='21' font-weight='500' fill='#a4b6cc' text-anchor='start'>確定日足   5日</text>
+<text x='700' y='391' font-size='21' font-weight='600' fill='#f0f5ff' text-anchor='end'>前日終値   52,208.00</text>
+<path d='M60 558 L60,525 217,427 374,501 531,550 688,476 L688 558 Z' fill='url(#fade)'/>
+<path d='M60 427 H688' stroke='#2b425b' stroke-dasharray='4 6'/>
+<path d='M60 489 H688' stroke='#2b425b' stroke-dasharray='4 6'/>
+<path d='M60 550 H688' stroke='#2b425b' stroke-dasharray='4 6'/>
+<polyline points='60,525 217,427 374,501 531,550 688,476' fill='none' stroke='#89cdff' stroke-width='4' stroke-linejoin='round'/>
+<circle cx='60' cy='525' r='6' stroke='#89cdff' stroke-width='3' fill='#122338'/>
+<text x='60' y='589' font-size='18' font-weight='500' fill='#a4b6cc' text-anchor='middle'>12/04</text>
+<circle cx='217' cy='427' r='6' stroke='#89cdff' stroke-width='3' fill='#122338'/>
+<text x='217' y='589' font-size='18' font-weight='500' fill='#a4b6cc' text-anchor='middle'>12/07</text>
+<circle cx='374' cy='501' r='6' stroke='#89cdff' stroke-width='3' fill='#122338'/>
+<text x='374' y='589' font-size='18' font-weight='500' fill='#a4b6cc' text-anchor='middle'>12/08</text>
+<circle cx='531' cy='550' r='6' stroke='#89cdff' stroke-width='3' fill='#122338'/>
+<text x='531' y='589' font-size='18' font-weight='500' fill='#a4b6cc' text-anchor='middle'>12/09</text>
+<circle cx='688' cy='476' r='6' stroke='#89cdff' stroke-width='3' fill='#122338'/>
+<text x='688' y='589' font-size='18' font-weight='500' fill='#a4b6cc' text-anchor='middle'>12/10</text>
+<rect x='752' y='96' width='504' height='96' rx='14' fill='#122338'/>
+<text x='772' y='136' font-size='24' font-weight='600' fill='#f0f5ff' text-anchor='start'>TOPIX</text>
+<text x='772' y='170' font-size='19' font-weight='500' fill='#a4b6cc' text-anchor='start'>12/10  終値</text>
+<text x='1099' y='154' font-size='31' font-weight='600' fill='#f0f5ff' text-anchor='end'>3,286.80</text>
+<text x='1237' y='154' font-size='26' font-weight='600' fill='#ff907f' text-anchor='end'>-1.58%</text>
+<rect x='752' y='200' width='504' height='96' rx='14' fill='#122338'/>
+<text x='772' y='240' font-size='24' font-weight='600' fill='#f0f5ff' text-anchor='start'>S&amp;P 500</text>
+<text x='772' y='274' font-size='19' font-weight='500' fill='#a4b6cc' text-anchor='start'>12/10  終値</text>
+<text x='1099' y='258' font-size='31' font-weight='600' fill='#f0f5ff' text-anchor='end'>6,827.20</text>
+<text x='1237' y='258' font-size='26' font-weight='600' fill='#64e4b6' text-anchor='end'>+1.21%</text>
+<rect x='752' y='304' width='504' height='96' rx='14' fill='#122338'/>
+<text x='772' y='344' font-size='24' font-weight='600' fill='#f0f5ff' text-anchor='start'>NASDAQ総合</text>
+<text x='772' y='378' font-size='19' font-weight='500' fill='#a4b6cc' text-anchor='start'>12/10  終値</text>
+<text x='1099' y='362' font-size='31' font-weight='600' fill='#f0f5ff' text-anchor='end'>21,912.00</text>
+<text x='1237' y='362' font-size='26' font-weight='600' fill='#ff907f' text-anchor='end'>-1.58%</text>
+<rect x='752' y='408' width='504' height='96' rx='14' fill='#122338'/>
+<text x='772' y='448' font-size='24' font-weight='600' fill='#f0f5ff' text-anchor='start'>SOX</text>
+<text x='772' y='482' font-size='19' font-weight='500' fill='#a4b6cc' text-anchor='start'>12/10  終値</text>
+<text x='1099' y='466' font-size='31' font-weight='600' fill='#f0f5ff' text-anchor='end'>8,132.40</text>
+<text x='1237' y='466' font-size='26' font-weight='600' fill='#64e4b6' text-anchor='end'>+1.21%</text>
+<rect x='752' y='512' width='504' height='96' rx='14' fill='#122338'/>
+<text x='772' y='552' font-size='24' font-weight='600' fill='#f0f5ff' text-anchor='start'>VIX</text>
+<text x='772' y='586' font-size='19' font-weight='500' fill='#a4b6cc' text-anchor='start'>12/10  終値</text>
+<text x='1099' y='570' font-size='31' font-weight='600' fill='#f0f5ff' text-anchor='end'>18.92</text>
+<text x='1237' y='570' font-size='26' font-weight='600' fill='#ff907f' text-anchor='end'>-1.58%</text>
+<rect x='24' y='640' width='176' height='64' rx='12' fill='#b9dcf7'/>
+<text x='112' y='681' font-size='23' font-weight='600' fill='#091523' text-anchor='middle'>自動</text>
+<rect x='216' y='640' width='104' height='64' rx='12' fill='#b9dcf7'/>
+<text x='268' y='681' font-size='23' font-weight='600' fill='#091523' text-anchor='middle'>5日</text>
+<rect x='328' y='640' width='104' height='64' rx='12' fill='#1d334a'/>
+<text x='380' y='681' font-size='23' font-weight='600' fill='#f0f5ff' text-anchor='middle'>20日</text>
+<rect x='440' y='640' width='104' height='64' rx='12' fill='#1d334a'/>
+<text x='492' y='681' font-size='23' font-weight='600' fill='#f0f5ff' text-anchor='middle'>60日</text>
+<rect x='560' y='640' width='168' height='64' rx='12' fill='#1d334a'/>
+<text x='644' y='681' font-size='23' font-weight='600' fill='#f0f5ff' text-anchor='middle'>再取得</text>
+<rect x='752' y='640' width='232' height='64' rx='12' fill='#1d334a'/>
+<text x='868' y='681' font-size='23' font-weight='600' fill='#f0f5ff' text-anchor='middle'>比較    1 / 1</text>
+<rect x='1000' y='640' width='256' height='64' rx='12' fill='#1d334a'/>
+<text x='1128' y='681' font-size='23' font-weight='600' fill='#f0f5ff' text-anchor='middle'>端末情報</text>
+</svg>

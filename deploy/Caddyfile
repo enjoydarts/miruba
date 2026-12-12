@@ -1,0 +1,23 @@
+{
+	log {
+		format filter {
+			request delete
+			resp_headers delete
+		}
+	}
+}
+
+{$MARKET_HOST} {
+	handle /v1/board {
+		reverse_proxy app:8080 {
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 10s
+			}
+		}
+	}
+
+	handle {
+		respond 404
+	}
+}

@@ -1,0 +1,20 @@
+[
+  {
+    "code": "N225.INDX",
+    "timestamp": 1796950800,
+    "close": 52364,
+    "previousClose": 52208
+  },
+  {
+    "code": "TOPX.INDX",
+    "timestamp": "NA",
+    "close": "NA",
+    "previousClose": 3300
+  },
+  {
+    "code": "USDJPY.FOREX",
+    "timestamp": 1796951640,
+    "close": 157.12345,
+    "previousClose": 157.1
+  }
+]

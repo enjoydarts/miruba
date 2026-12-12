@@ -1,0 +1,92 @@
+[
+  {
+    "id": "N225",
+    "title": "日経平均",
+    "market": "JP",
+    "eodhd": "N225.INDX",
+    "group": "base",
+    "display_decimals": 2,
+    "policy": "index"
+  },
+  {
+    "id": "TOPX",
+    "title": "TOPIX",
+    "market": "JP",
+    "eodhd": "TOPX.INDX",
+    "group": "base",
+    "display_decimals": 2,
+    "policy": "daily"
+  },
+  {
+    "id": "GSPC",
+    "title": "S&P 500",
+    "market": "US",
+    "eodhd": "GSPC.INDX",
+    "group": "base",
+    "display_decimals": 2,
+    "policy": "index"
+  },
+  {
+    "id": "IXIC",
+    "title": "NASDAQ総合",
+    "market": "US",
+    "eodhd": "IXIC.INDX",
+    "group": "base",
+    "display_decimals": 2,
+    "policy": "index"
+  },
+  {
+    "id": "SOX",
+    "title": "SOX",
+    "market": "US",
+    "eodhd": "SOX.INDX",
+    "group": "base",
+    "display_decimals": 2,
+    "policy": "index"
+  },
+  {
+    "id": "VIX",
+    "title": "VIX",
+    "market": "US",
+    "eodhd": "VIX.INDX",
+    "group": "base",
+    "display_decimals": 2,
+    "policy": "index"
+  },
+  {
+    "id": "USDJPY",
+    "title": "米ドル／円",
+    "market": "FX",
+    "eodhd": "USDJPY.FOREX",
+    "group": "base",
+    "display_decimals": 2,
+    "policy": "fx"
+  },
+  {
+    "id": "DJI",
+    "title": "NYダウ",
+    "market": "US",
+    "eodhd": "DJI.INDX",
+    "group": "us_extra",
+    "display_decimals": 2,
+    "policy": "index"
+  },
+  {
+    "id": "NDX",
+    "title": "NASDAQ 100",
+    "market": "US",
+    "eodhd": "NDX.INDX",
+    "group": "us_extra",
+    "display_decimals": 2,
+    "policy": "index"
+  },
+  {
+    "id": "NYFANG",
+    "title": "FANG+",
+    "market": "US",
+    "eodhd": "NYFANG.INDX",
+    "group": "us_extra",
+    "display_decimals": 2,
+    "policy": "index"
+  }
+]

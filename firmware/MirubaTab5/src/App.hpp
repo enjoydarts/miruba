@@ -1,0 +1,1075 @@
+#pragma once
+
+#include <Arduino.h>
+#include <HTTPClient.h>
+#include <M5Unified.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <Wire.h>
+#include <esp_heap_caps.h>
+#include <mbedtls/base64.h>
+#include <time.h>
+
+#include <cctype>
+#include <new>
+#include <string>
+
+#include "BoardTransport.hpp"
+#include "ConfigStore.hpp"
+#include "generated/Board.hpp"
+#include "generated/Layout.hpp"
+#if MIRUBA_HAS_KEYBOARD
+#include <M5UnitUnified.h>
+#include <M5UnitUnifiedKEYBOARD.h>
+#include <M5Utility.h>
+
+#include <M5HAL.hpp>
+#endif
+
+namespace miruba {
+constexpr uint16_t bg = 0x08CB;
+constexpr uint16_t panel = 0x1227;
+constexpr uint16_t white = 0xEF7F;
+constexpr uint16_t muted = 0xA596;
+constexpr uint16_t green = 0x66F6;
+constexpr uint16_t red = 0xF47F;
+constexpr uint16_t amber = 0xF65C;
+
+struct NetworkMessage {
+  bool hasBoard = false;
+  bool clearBoard = false;
+  uint32_t configGeneration = 0;
+  uint32_t retryAfter = 0;
+  tab5::Board board{};
+  char status[32]{};
+};
+
+class App {
+  tab5::Selection selection_;
+  tab5::Board board_;
+  ConfigStore configStore_;
+  DeviceConfig config_{};
+  SemaphoreHandle_t configMutex_ = nullptr;
+  uint32_t configGeneration_ = 1;
+  QueueHandle_t networkQueue_ = nullptr;
+  TaskHandle_t networkTask_ = nullptr;
+  bool configured_ = false;
+  bool diagnostic_ = false;
+  bool usbWindow_ = false;
+  bool clearPending_ = false;
+  bool clearHolding_ = false;
+  bool inputOverflow_ = false;
+  size_t inputLength_ = 0;
+  uint32_t usbUntil_ = 0;
+  uint32_t rateLimitUntil_ = 0;
+  uint32_t wakeUntil_ = 0;
+  uint32_t clearHoldStarted_ = 0;
+  uint32_t lastReady_ = 0;
+  uint32_t lastSerialByte_ = 0;
+  uint32_t nonceAt_ = 0;
+  char nonce_[33]{};
+  char inputLine_[2049]{};
+  char encodedPayload_[1925]{};
+  uint8_t jsonPayload_[ConfigStore::PayloadLimit + 1]{};
+  uint32_t lastClock_ = 0;
+  uint32_t lastTouch_ = 0;
+  volatile uint16_t pollInterval_ = 300;
+  volatile bool refreshRequested_ = false;
+  int page_ = 0;
+  int period_ = 5;
+  int brightness_ = 98;
+  int appliedBrightness_ = -1;
+  bool dim_ = true;
+  bool dimmed_ = false;
+  bool touchWasDown_ = false;
+  bool swallowTouch_ = false;
+  int touchX_ = 0, touchY_ = 0;
+  tab5::Target touchTarget_{tab5::Hit::None, -1};
+  tab5::Symbol touchMain_ = tab5::Symbol::GSPC;
+  int touchPage_ = 0;
+  bool touchExtra_ = false;
+  char origin_[161]{};
+  char token_[44]{};
+  char status_[32] = "CONFIG REQUIRED";
+  tab5::Quote demoQuote_{};
+#if MIRUBA_HAS_KEYBOARD
+  m5::unit::UnitUnified units_;
+  m5::unit::UnitTab5Keyboard keyboard_;
+  bool hasKeyboard_ = false;
+#endif
+
+  static const char* name(tab5::Symbol s) {
+    static const char* names[] = {"Nikkei 225", "TOPIX",     "S&P 500",   "NASDAQ Composite",
+                                  "SOX",        "VIX",       "USD / JPY", "Dow Jones",
+                                  "NASDAQ 100", "NYSE FANG+"};
+    return names[static_cast<unsigned>(s)];
+  }
+  static void priceText(int64_t price, char* out, size_t size) {
+    const int64_t whole = price / 10000;
+    const unsigned fraction = unsigned((price % 10000) / 100);
+    char digits[24];
+    snprintf(digits, sizeof(digits), "%lld", static_cast<long long>(whole));
+    size_t at = 0, len = strlen(digits);
+    for (size_t i = 0; i < len && at + 1 < size; ++i) {
+      out[at++] = digits[i];
+      if ((len - i - 1) % 3 == 0 && i + 1 < len && at + 1 < size)
+        out[at++] = ',';
+    }
+    if (at + 4 < size) {
+      out[at++] = '.';
+      out[at++] = char('0' + fraction / 10);
+      out[at++] = char('0' + fraction % 10);
+      out[at] = 0;
+    } else if (size)
+      out[size - 1] = 0;
+  }
+  static void dayText(int32_t day, char* out, size_t size) {
+    if (day <= 0) {
+      snprintf(out, size, "--");
+      return;
+    }
+    snprintf(out, size, "%04d-%02d-%02d", int(day / 10000), int((day / 100) % 100), int(day % 100));
+  }
+  static void epochText(int64_t epoch, char* out, size_t size) {
+    if (epoch <= 0) {
+      snprintf(out, size, "--:--");
+      return;
+    }
+    time_t local = static_cast<time_t>(epoch + 9 * 3600);
+    struct tm parts{};
+    gmtime_r(&local, &parts);
+    snprintf(out, size, "%02d:%02d", parts.tm_hour, parts.tm_min);
+  }
+  static const char* phaseName(tab5::SessionPhase phase) {
+    switch (phase) {
+      case tab5::SessionPhase::Pre:
+        return "PRE";
+      case tab5::SessionPhase::Open:
+        return "OPEN";
+      case tab5::SessionPhase::Break:
+        return "BREAK";
+      case tab5::SessionPhase::Post:
+        return "POST";
+      case tab5::SessionPhase::Closed:
+        return "CLOSED";
+      default:
+        return "UNKNOWN";
+    }
+  }
+  static const char* eventName(tab5::SessionEvent event) {
+    switch (event) {
+      case tab5::SessionEvent::Open:
+        return "open";
+      case tab5::SessionEvent::Break:
+        return "break";
+      case tab5::SessionEvent::Resume:
+        return "resume";
+      case tab5::SessionEvent::Close:
+        return "close";
+      default:
+        return "";
+    }
+  }
+  void sessionText(const char* market, const tab5::Session& session, char* out, size_t size) {
+    snprintf(out, size, "%s %02d/%02d/%02d %s", market, int((session.day / 10000) % 100),
+             int((session.day / 100) % 100), int(session.day % 100), phaseName(session.phase));
+  }
+  void sessionNextText(const tab5::Session& session, char* out, size_t size) {
+    if (session.nextEvent == tab5::SessionEvent::Unknown || session.nextAt == 0) {
+      snprintf(out, size, "calendar unknown");
+      return;
+    }
+    char next[12];
+    epochText(session.nextAt, next, sizeof(next));
+    snprintf(out, size, "%s %s", eventName(session.nextEvent), next);
+  }
+  bool loadConfig() {
+    const auto loaded = configStore_.load(config_);
+    configured_ = loaded == ConfigStore::Load::Active || loaded == ConfigStore::Load::Fallback;
+    if (configured_) {
+      strlcpy(origin_, config_.origin, sizeof(origin_));
+      strlcpy(token_, config_.token, sizeof(token_));
+      brightness_ = config_.brightness;
+      dim_ = config_.night;
+    }
+    return configured_;
+  }
+  void publishConfig(const DeviceConfig& next) {
+    if (configMutex_)
+      xSemaphoreTake(configMutex_, portMAX_DELAY);
+    config_ = next;
+    ++configGeneration_;
+    if (configMutex_)
+      xSemaphoreGive(configMutex_);
+    configured_ = true;
+    refreshRequested_ = true;
+    rateLimitUntil_ = 0;
+    board_ = tab5::Board{};
+    selection_.reset();
+    page_ = 0;
+    strlcpy(origin_, config_.origin, sizeof(origin_));
+    strlcpy(token_, config_.token, sizeof(token_));
+    brightness_ = config_.brightness;
+    dim_ = config_.night;
+  }
+  void clearPublishedConfig() {
+    if (configMutex_)
+      xSemaphoreTake(configMutex_, portMAX_DELAY);
+    volatile uint8_t* bytes = reinterpret_cast<volatile uint8_t*>(&config_);
+    for (size_t i = 0; i < sizeof(config_); ++i) bytes[i] = 0;
+    ++configGeneration_;
+    if (configMutex_)
+      xSemaphoreGive(configMutex_);
+    configured_ = false;
+    refreshRequested_ = false;
+    rateLimitUntil_ = 0;
+    board_ = tab5::Board{};
+    selection_.reset();
+    page_ = 0;
+    volatile char* origin = origin_;
+    for (size_t i = 0; i < sizeof(origin_); ++i) origin[i] = 0;
+    volatile char* token = token_;
+    for (size_t i = 0; i < sizeof(token_); ++i) token[i] = 0;
+  }
+  uint32_t copyConfig(DeviceConfig& copy) {
+    if (configMutex_)
+      xSemaphoreTake(configMutex_, portMAX_DELAY);
+    copy = config_;
+    uint32_t generation = configGeneration_;
+    if (configMutex_)
+      xSemaphoreGive(configMutex_);
+    return generation;
+  }
+  void drawHeader() {
+    auto& d = M5.Display;
+    d.fillRect(0, 0, 1280, 80, bg);
+    d.setTextDatum(0);
+    d.setTextColor(white, bg);
+    d.setFont(&fonts::lgfxJapanGothic_24);
+    struct tm local{};
+    if (board_.valid && board_.replay) {
+      time_t demoJst = static_cast<time_t>(board_.generatedAt + 9 * 3600);
+      gmtime_r(&demoJst, &local);
+      char clock[28];
+      snprintf(clock, sizeof(clock), "%02d:%02d:%02d JST", local.tm_hour, local.tm_min, local.tm_sec);
+      d.drawString(clock, 24, 22);
+    } else if (getLocalTime(&local, 0)) {
+      char clock[24];
+      snprintf(clock, sizeof(clock), "%02d:%02d:%02d JST", local.tm_hour, local.tm_min, local.tm_sec);
+      d.drawString(clock, 24, 22);
+    } else
+      d.drawString("--:-- JST", 24, 22);
+    d.setTextColor(board_.replay ? amber : muted, bg);
+    d.drawString(board_.replay ? "DEMO" : status_, 250, 22);
+    d.setFont(&fonts::lgfxJapanGothic_12);
+    char jp[80], us[80], jpNext[32], usNext[32];
+    sessionText("JP", board_.jp, jp, sizeof(jp));
+    sessionText("US", board_.us, us, sizeof(us));
+    sessionNextText(board_.jp, jpNext, sizeof(jpNext));
+    sessionNextText(board_.us, usNext, sizeof(usNext));
+    d.setTextColor(muted, bg);
+    d.drawString(jp, 490, 10);
+    d.drawString(jpNext, 490, 45);
+    d.drawString(us, 675, 10);
+    d.drawString(usNext, 675, 45);
+    drawFX();
+  }
+  void drawFX() {
+    auto& d = M5.Display;
+    d.fillRect(888, 0, 368, 80, bg);
+    d.setTextDatum(0);
+    d.setFont(&fonts::lgfxJapanGothic_16);
+    d.setTextColor(muted, bg);
+    d.drawString("USD / JPY", 900, 8);
+    int i = board_.quoteIndex(tab5::Symbol::USDJPY);
+    if (i < 0 || !board_.quotes[i].hasPrice) {
+      d.setTextColor(white, bg);
+      d.drawString("—", 900, 34);
+      return;
+    }
+    char value[32];
+    priceText(board_.quotes[i].price, value, sizeof(value));
+    d.setTextColor(white, bg);
+    d.drawString(value, 900, 34);
+    if (board_.quotes[i].hasChange) {
+      char change[24];
+      snprintf(change, sizeof(change), "%+.2f%%", board_.quotes[i].changeBp / 100.0);
+      d.setTextColor(board_.quotes[i].changeBp >= 0 ? green : red, bg);
+      d.drawString(change, 1080, 38);
+    }
+    char fxInfo[48], fxDay[16];
+    dayText(board_.quotes[i].day, fxDay, sizeof(fxDay));
+    if (board_.quotes[i].asOf > 0) {
+      char observed[12];
+      epochText(board_.quotes[i].asOf, observed, sizeof(observed));
+      snprintf(fxInfo, sizeof(fxInfo), "%s  %s%s", fxDay, observed,
+               board_.quotes[i].quality == 1 ? "  STALE" : "");
+    } else {
+      snprintf(fxInfo, sizeof(fxInfo), "%s%s", fxDay, board_.quotes[i].quality == 1 ? "  STALE" : "");
+    }
+    d.setFont(&fonts::lgfxJapanGothic_12);
+    d.setTextColor(board_.quotes[i].quality == 1 ? amber : muted, bg);
+    d.drawString(fxInfo, 900, 62);
+  }
+  const tab5::Quote* currentQuote() const {
+    int i = board_.quoteIndex(selection_.current());
+    return i < 0 ? nullptr : &board_.quotes[i];
+  }
+  void drawMain() {
+    auto& d = M5.Display;
+    d.fillRoundRect(24, 96, 704, 520, 14, panel);
+    d.setTextDatum(0);
+    d.setTextColor(white, panel);
+    d.setFont(&fonts::lgfxJapanGothic_40);
+    d.drawString(name(selection_.current()), 52, 122);
+    if (selection_.mode() == tab5::Mode::Pin) {
+      d.fillRoundRect(540, 108, 172, 64, 10, amber);
+      d.setTextColor(bg, amber);
+      d.setFont(&fonts::lgfxJapanGothic_20);
+      d.drawString("固定解除", 558, 126);
+    } else {
+      d.drawRoundRect(540, 108, 172, 64, 10, muted);
+      d.setTextColor(white, panel);
+      d.setFont(&fonts::lgfxJapanGothic_20);
+      d.drawString("固定", 584, 126);
+    }
+    const auto* q = currentQuote();
+    char value[40];
+    if (q && q->hasPrice)
+      priceText(q->price, value, sizeof(value));
+    else
+      strcpy(value, "—");
+    d.setTextFont(7);
+    d.setTextSize(1);
+    d.setTextColor(q && q->hasChange ? (q->changeBp >= 0 ? green : red) : white, panel);
+    d.drawString(value, 52, 215);
+    d.setTextFont(1);
+    if (q && q->hasChange) {
+      char change[64];
+      snprintf(change, sizeof(change), "%+.2f%%   %+.4f", q->changeBp / 100.0,
+               (q->price - q->previous) / 10000.0);
+      d.setFont(&fonts::lgfxJapanGothic_24);
+      d.drawString(change, 52, 310);
+    }
+    d.setFont(&fonts::lgfxJapanGothic_16);
+    d.setTextColor(muted, panel);
+    if (q) {
+      char day[16], observed[12], fetched[12], line[128];
+      dayText(q->day, day, sizeof(day));
+      epochText(q->asOf, observed, sizeof(observed));
+      epochText(q->fetchedAt, fetched, sizeof(fetched));
+      snprintf(line, sizeof(line), "%s  %s%s", q->kind == 0 ? "確定日足" : "遅延値", day,
+               q->quality == 1 ? "  STALE" : "");
+      d.setTextColor(q->quality == 1 ? amber : muted, panel);
+      d.drawString(line, 52, 360);
+      snprintf(line, sizeof(line), "%s  観測 %s JST  受信 %s JST",
+               q->source == 2   ? "fixture"
+               : q->source == 0 ? "eodhd"
+               : q->source == 1 ? "jquants"
+                                : "none",
+               observed, fetched);
+      d.drawString(line, 52, 385);
+    }
+    drawChart(q);
+  }
+  void drawChart(const tab5::Quote* q) {
+    auto& d = M5.Display;
+    constexpr int x = 52, y = 412, w = 648, h = 162;
+    d.fillRect(x, y, w, h, panel);
+    if (!q || !q->seriesCount) {
+      d.setFont(&fonts::lgfxJapanGothic_16);
+      d.setTextColor(muted, panel);
+      d.drawString("確定日足なし", x, y + 66);
+      return;
+    }
+    unsigned count = q->seriesCount;
+    if (count > unsigned(period_))
+      count = unsigned(period_);
+    unsigned start = q->seriesCount - count;
+    int64_t low = q->series[start].close, high = low;
+    for (unsigned i = start + 1; i < q->seriesCount; ++i) {
+      low = std::min(low, q->series[i].close);
+      high = std::max(high, q->series[i].close);
+    }
+    int64_t pad = (high - low) / 10;
+    if (!pad)
+      pad = std::max<int64_t>(1, high / 1000);
+    low -= pad;
+    high += pad;
+    if (count == 1) {
+      d.fillCircle(x + w / 2, y + h / 2, 4, green);
+      return;
+    }
+    for (unsigned i = 1; i < count; ++i) {
+      int x1 = x + int((i - 1) * uint64_t(w - 12) / (count - 1)) + 6,
+          x2 = x + int(i * uint64_t(w - 12) / (count - 1)) + 6;
+      int y1 = y + h - 8 - int((q->series[start + i - 1].close - low) * uint64_t(h - 16) / (high - low));
+      int y2 = y + h - 8 - int((q->series[start + i].close - low) * uint64_t(h - 16) / (high - low));
+      d.drawLine(x1, y1, x2, y2, green);
+    }
+  }
+  void drawRows() {
+    auto& d = M5.Display;
+    tab5::Rows rows = tab5::visibleRows(selection_.current(), board_.extraUS);
+    for (int line = 0; line < 5; ++line) {
+      auto r = tab5::row(line);
+      d.fillRoundRect(r.x, r.y, r.w, r.h, 10, panel);
+      tab5::Symbol sym;
+      if (!rows.at(page_, line, sym))
+        continue;
+      int i = board_.quoteIndex(sym);
+      if (i < 0)
+        continue;
+      const auto& q = board_.quotes[i];
+      d.setTextDatum(0);
+      d.setTextFont(2);
+      d.setTextColor(white, panel);
+      d.drawString(name(sym), r.x + 18, r.y + 12);
+      char date[16], observed[12], detail[48];
+      dayText(q.day, date, sizeof(date));
+      epochText(q.asOf, observed, sizeof(observed));
+      snprintf(detail, sizeof(detail), "%s %s%s", q.kind == 0 ? "EOD" : "DELAYED", date,
+               q.quality == 1 ? "  STALE" : "");
+      d.setTextColor(q.quality == 1 ? amber : muted, panel);
+      d.drawString(detail, r.x + 18, r.y + 55);
+      if (q.hasPrice) {
+        char val[40];
+        priceText(q.price, val, sizeof(val));
+        d.setTextDatum(2);
+        d.setTextColor(q.hasChange ? (q.changeBp >= 0 ? green : red) : white, panel);
+        d.drawString(val, r.x + r.w - 16, r.y + 15);
+        if (q.asOf > 0) {
+          char time[24];
+          snprintf(time, sizeof(time), "観測 %s JST", observed);
+          d.setTextFont(1);
+          d.setTextColor(muted, panel);
+          d.drawString(time, r.x + r.w - 16, r.y + 62);
+        }
+      }
+    }
+  }
+  void drawControls() {
+    auto& d = M5.Display;
+    const int y = 640;
+    d.setTextDatum(4);
+    d.setFont(&fonts::lgfxJapanGothic_16);
+    tab5::Rect rects[] = {tab5::automatic, tab5::period5, tab5::period20,  tab5::period60,
+                          tab5::refresh,   tab5::pages,   tab5::diagnostic};
+    const char* labels[] = {selection_.mode() == tab5::Mode::Auto ? "Auto" : "自動へ",
+                            "5日",
+                            "20日",
+                            "60日",
+                            "再取得",
+                            "ページ",
+                            "端末情報"};
+    for (int i = 0; i < 7; ++i) {
+      auto r = rects[i];
+      d.drawRoundRect(r.x, y, r.w, r.h, 9, muted);
+      d.setTextColor(white, bg);
+      d.drawString(labels[i], r.x + r.w / 2, y + 32);
+    }
+    if (selection_.mode() == tab5::Mode::Peek) {
+      uint32_t elapsed = millis();
+      uint32_t remain = elapsed >= 60000 ? 0 : 60 - elapsed / 1000;
+      char remaining[12];
+      snprintf(remaining, sizeof(remaining), "%lus", static_cast<unsigned long>(remain));
+      d.setTextDatum(0);
+      d.drawString(remaining, 74, 620);
+    }
+  }
+  void drawDiagnostic() {
+    auto& d = M5.Display;
+    d.fillScreen(bg);
+    d.setTextDatum(0);
+    d.setTextColor(white, bg);
+    d.setFont(&fonts::lgfxJapanGothic_32);
+    d.drawString("Miruba Terminal", 32, 30);
+    d.setFont(&fonts::lgfxJapanGothic_20);
+    d.setTextColor(muted, bg);
+    char line[160];
+    snprintf(line, sizeof(line), "FW 0.1.0   Uptime %lus", static_cast<unsigned long>(millis() / 1000));
+    d.drawString(line, 32, 110);
+    snprintf(line, sizeof(line), "Wi-Fi %s   API %s",
+             WiFi.status() == WL_CONNECTED ? "connected" : "offline",
+             configured_ ? status_ : "not configured");
+    d.drawString(line, 32, 160);
+    snprintf(line, sizeof(line), "Focus %s", name(selection_.current()));
+    d.drawString(line, 32, 210);
+    d.drawString("パスワードと端末トークンは画面・ログに表示しません。", 32, 290);
+    d.drawRoundRect(1000, 640, 256, 64, 9, muted);
+    d.setTextColor(white, bg);
+    d.drawString("戻る", 1080, 658);
+    d.drawRoundRect(560, 640, 168, 64, 9, muted);
+    d.drawString(clearPending_ ? "5秒長押しで消去" : "USB設定", 585, 658);
+  }
+  void redraw() {
+    if (diagnostic_) {
+      drawDiagnostic();
+      return;
+    }
+    drawHeader();
+    drawMain();
+    drawRows();
+    drawControls();
+  }
+  void updateBrightness(uint32_t now) {
+    struct tm local{};
+    const bool clockReady = getLocalTime(&local, 0);
+    if (wakeUntil_ && static_cast<int32_t>(now - wakeUntil_) >= 0)
+      wakeUntil_ = 0;
+    const bool nightHours = clockReady && (local.tm_hour >= 23 || local.tm_hour < 7);
+    dimmed_ = dim_ && nightHours && !wakeUntil_;
+    const int target = dimmed_ ? std::min(brightness_, 24) : brightness_;
+    if (target != appliedBrightness_) {
+      M5.Display.setBrightness(target);
+      appliedBrightness_ = target;
+    }
+  }
+  void makeNonce(uint32_t now) {
+    for (int i = 0; i < 16; ++i) snprintf(nonce_ + i * 2, 3, "%02x", unsigned(esp_random() & 0xff));
+    nonce_[32] = 0;
+    nonceAt_ = now;
+  }
+  void clearInput() {
+    volatile char* p = inputLine_;
+    for (size_t i = 0; i < sizeof(inputLine_); ++i) p[i] = 0;
+    inputLength_ = 0;
+    inputOverflow_ = false;
+  }
+  void serialReply(const char* code) {
+    Serial.printf("TAB5 ERR %s\n", code);
+  }
+  bool acceptSet(uint32_t now) {
+    if (inputOverflow_ || !usbWindow_ || !nonce_[0] || now - nonceAt_ > 60000)
+      return false;
+    const char prefix[] = "SET ";
+    if (inputLength_ < sizeof(prefix) - 1 + 32 + 1 ||
+        std::memcmp(inputLine_, prefix, sizeof(prefix) - 1) != 0)
+      return false;
+    if (std::memcmp(inputLine_ + 4, nonce_, 32) != 0 || inputLine_[36] != ' ')
+      return false;
+    char* encoded = inputLine_ + 37;
+    size_t encodedLength = std::strlen(encoded);
+    if (!encodedLength || encodedLength > 1920 || encodedLength % 4 == 1)
+      return false;
+    for (size_t i = 0; i < encodedLength; ++i) {
+      if (encoded[i] == '-')
+        encoded[i] = '+';
+      else if (encoded[i] == '_')
+        encoded[i] = '/';
+      else if (!isalnum(static_cast<unsigned char>(encoded[i])))
+        return false;
+    }
+    memcpy(encodedPayload_, encoded, encodedLength);
+    size_t pad = (4 - encodedLength % 4) % 4;
+    while (pad--) encodedPayload_[encodedLength++] = '=';
+    encodedPayload_[encodedLength] = 0;
+    size_t decoded = 0;
+    if (mbedtls_base64_decode(jsonPayload_, sizeof(jsonPayload_) - 1, &decoded,
+                              reinterpret_cast<const uint8_t*>(encodedPayload_), encodedLength) != 0 ||
+        decoded > ConfigStore::PayloadLimit) {
+      volatile uint8_t* wipePayload = jsonPayload_;
+      for (size_t i = 0; i < sizeof(jsonPayload_); ++i) wipePayload[i] = 0;
+      volatile char* wipeEncoded = encodedPayload_;
+      for (size_t i = 0; i < sizeof(encodedPayload_); ++i) wipeEncoded[i] = 0;
+      Serial.println("TAB5 ERR FORMAT");
+      return true;
+    }
+    DeviceConfig candidate;
+    auto saved = configStore_.save(jsonPayload_, decoded, candidate);
+    volatile uint8_t* wipePayload = jsonPayload_;
+    for (size_t i = 0; i < sizeof(jsonPayload_); ++i) wipePayload[i] = 0;
+    volatile char* wipeEncoded = encodedPayload_;
+    for (size_t i = 0; i < sizeof(encodedPayload_); ++i) wipeEncoded[i] = 0;
+    if (saved != ConfigStore::Save::OK) {
+      serialReply(saved == ConfigStore::Save::Storage ? "STORAGE" : "INVALID");
+      return true;
+    }
+    publishConfig(candidate);
+    volatile uint8_t* secret = reinterpret_cast<volatile uint8_t*>(&candidate);
+    for (size_t i = 0; i < sizeof(candidate); ++i) secret[i] = 0;
+    usbWindow_ = false;
+    nonce_[0] = 0;
+    clearPending_ = false;
+    Serial.println("TAB5 OK 1");
+    strcpy(status_, "CONFIGURED");
+    return true;
+  }
+  bool acceptClear(uint32_t now) {
+    if (!usbWindow_ || !nonce_[0] || now - nonceAt_ > 60000 || inputOverflow_ || inputLength_ != 38 ||
+        std::memcmp(inputLine_, "CLEAR ", 6) != 0 || std::memcmp(inputLine_ + 6, nonce_, 32) != 0)
+      return false;
+    clearPending_ = true;
+    clearHolding_ = false;
+    drawDiagnostic();
+    return true;
+  }
+  void finishClear() {
+    if (!configStore_.clear()) {
+      Serial.println("TAB5 ERR STORAGE");
+      clearPending_ = false;
+      clearHolding_ = false;
+      return;
+    }
+    clearPublishedConfig();
+    clearPending_ = false;
+    clearHolding_ = false;
+    usbWindow_ = false;
+    nonce_[0] = 0;
+    Serial.println("TAB5 OK 1");
+    strcpy(status_, "CONFIG REQUIRED");
+    drawDiagnostic();
+  }
+  void serviceUSB(uint32_t now) {
+    if ((!configured_ || usbWindow_) && (!lastReady_ || now - lastReady_ >= 1000)) {
+      if (!nonce_[0] || now - nonceAt_ > 60000)
+        makeNonce(now);
+      Serial.printf("TAB5 READY 1 %s\n", nonce_);
+      lastReady_ = now;
+    }
+    if (inputLength_ && now - lastSerialByte_ > 5000) {
+      clearInput();
+      serialReply("TIMEOUT");
+    }
+    for (int i = 0; i < 256 && Serial.available(); ++i) {
+      int c = Serial.read();
+      if (c < 0)
+        break;
+      lastSerialByte_ = now;
+      if (c == '\r')
+        continue;
+      if (c == '\n') {
+        inputLine_[inputLength_] = 0;
+        bool clear = std::strncmp(inputLine_, "CLEAR ", 6) == 0;
+        bool valid = clear ? acceptClear(now) : acceptSet(now);
+        if (!valid)
+          serialReply(inputOverflow_ ? "FORMAT" : clear ? "DENIED" : "INVALID");
+        clearInput();
+        continue;
+      }
+      if (c == 0) {
+        inputOverflow_ = true;
+        continue;
+      }
+      if (inputLength_ + 1 >= sizeof(inputLine_)) {
+        inputOverflow_ = true;
+        continue;
+      }
+      if (!inputOverflow_)
+        inputLine_[inputLength_++] = char(c);
+    }
+  }
+  static void report(const NetworkMessage& message, const char* state, QueueHandle_t queue) {
+    if (!queue)
+      return;
+    NetworkMessage* next = new (std::nothrow) NetworkMessage(message);
+    if (!next)
+      return;
+    strlcpy(next->status, state, sizeof(next->status));
+    NetworkMessage* previous = nullptr;
+    if (xQueueReceive(queue, &previous, 0) == pdTRUE)
+      delete previous;
+    if (xQueueSend(queue, &next, 0) != pdTRUE)
+      delete next;
+  }
+  static void networkTaskEntry(void* context) {
+    static_cast<App*>(context)->networkLoop();
+  }
+  void networkLoop() {
+    while (!configured_) vTaskDelay(pdMS_TO_TICKS(1000));
+    WiFi.persistent(false);
+    WiFi.mode(WIFI_STA);
+    unsigned wifiIndex = 0;
+    uint32_t delaySeconds = 5;
+    uint32_t observedGeneration = 0;
+    bool authPaused = false;
+    static NetworkMessage message;
+    DeviceConfig deviceConfig{};
+    uint8_t* response =
+        static_cast<uint8_t*>(heap_caps_malloc(32768, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!response) {
+      report(message, "NO PSRAM", networkQueue_);
+      vTaskDelete(nullptr);
+      return;
+    }
+    for (;;) {
+      const uint32_t generation = copyConfig(deviceConfig);
+      message.configGeneration = generation;
+      message.retryAfter = 0;
+      if (generation != observedGeneration) {
+        observedGeneration = generation;
+        wifiIndex = 0;
+        delaySeconds = 5;
+        authPaused = false;
+        WiFi.disconnect(false, false);
+      }
+      if (authPaused) {
+        vTaskDelay(pdMS_TO_TICKS(250));
+        continue;
+      }
+      if (WiFi.status() != WL_CONNECTED) {
+        WiFi.disconnect(false, false);
+        if (deviceConfig.wifiCount) {
+          const auto& network = deviceConfig.wifi[wifiIndex % deviceConfig.wifiCount];
+          WiFi.begin(network.ssid, network.password);
+          wifiIndex++;
+        }
+        report(message, "JOINING", networkQueue_);
+        uint32_t started = millis();
+        while (WiFi.status() != WL_CONNECTED && millis() - started < 15000) {
+          vTaskDelay(pdMS_TO_TICKS(100));
+        }
+        if (WiFi.status() != WL_CONNECTED) {
+          report(message, "WIFI OFFLINE", networkQueue_);
+          vTaskDelay(pdMS_TO_TICKS(delaySeconds * 1000));
+          delaySeconds = std::min<uint32_t>(delaySeconds * 2, 300);
+          continue;
+        }
+        delaySeconds = 5;
+        configTzTime("JST-9", "pool.ntp.org", "time.google.com");
+        started = millis();
+        time_t utc = 0;
+        while (utc < 1700000000 && millis() - started < 15000) {
+          time(&utc);
+          vTaskDelay(pdMS_TO_TICKS(100));
+        }
+        if (utc < 1700000000) {
+          report(message, "TIME NOT SYNCED", networkQueue_);
+          vTaskDelay(pdMS_TO_TICKS(60000));
+          continue;
+        }
+      }
+      FetchResult fetch = fetchBoard(deviceConfig, response, 32768);
+      bool fetchOkay = false;
+      bool forceRateWait = false;
+      uint32_t waitSeconds = delaySeconds;
+      if (fetch.error != FetchError::None) {
+        const char* state = fetch.error == FetchError::TLS        ? "TLS ERROR"
+                            : fetch.error == FetchError::Timeout  ? "TIMEOUT"
+                            : fetch.error == FetchError::Protocol ? "BAD RESPONSE"
+                                                                  : "NETWORK ERROR";
+        report(message, state, networkQueue_);
+        if (fetch.error == FetchError::TLS) {
+          waitSeconds = 60;
+          forceRateWait = true;
+        }
+      } else if (fetch.status == 401) {
+        message.clearBoard = true;
+        report(message, "KEY REJECTED", networkQueue_);
+        message.clearBoard = false;
+        authPaused = true;
+        continue;
+      } else if (fetch.status == 429) {
+        message.retryAfter = fetch.retryAfter > 0 && fetch.retryAfter <= 900 ? fetch.retryAfter : 900;
+        report(message, "RATE LIMITED", networkQueue_);
+        waitSeconds = message.retryAfter;
+        forceRateWait = true;
+      } else if (fetch.status != 200)
+        report(message, "API ERROR", networkQueue_);
+      else if (tab5::decodeBoardInto(reinterpret_cast<const char*>(response), fetch.length,
+                                     message.board)) {
+        message.hasBoard = true;
+        report(message, "ONLINE", networkQueue_);
+        message.hasBoard = false;
+        fetchOkay = true;
+        delaySeconds = 5;
+      } else
+        report(message, "BAD JSON", networkQueue_);
+      if (!fetchOkay && waitSeconds < 300)
+        delaySeconds = std::min<uint32_t>(delaySeconds * 2, 300);
+      const uint16_t seconds = fetchOkay ? (pollInterval_ ? pollInterval_ : 300) : uint16_t(waitSeconds);
+      for (uint32_t passed = 0; passed < uint32_t(seconds) * 10 && WiFi.status() == WL_CONNECTED &&
+                                (forceRateWait || !refreshRequested_);
+           ++passed)
+        vTaskDelay(pdMS_TO_TICKS(100));
+      refreshRequested_ = false;
+    }
+    heap_caps_free(response);
+  }
+  void handleTap(int x, int y, uint32_t now) {
+    if (diagnostic_) {
+      if (tab5::Rect{1000, 640, 256, 64}.has(x, y)) {
+        diagnostic_ = false;
+        redraw();
+        return;
+      }
+      if (tab5::Rect{560, 640, 168, 64}.has(x, y)) {
+        usbWindow_ = true;
+        usbUntil_ = now + 60000;
+        nonce_[0] = 0;
+        lastReady_ = 0;
+        drawDiagnostic();
+        return;
+      }
+      return;
+    }
+    auto target = tab5::hit(x, y);
+    if (target.hit == tab5::Hit::None)
+      return;
+    selection_.interact(now);
+    switch (target.hit) {
+      case tab5::Hit::FX:
+        selection_.choose(tab5::Symbol::USDJPY, now);
+        page_ = 0;
+        break;
+      case tab5::Hit::Pin:
+        selection_.toggle();
+        break;
+      case tab5::Hit::Auto:
+        selection_.reset();
+        page_ = 0;
+        break;
+      case tab5::Hit::D5:
+        period_ = 5;
+        break;
+      case tab5::Hit::D20:
+        period_ = 20;
+        break;
+      case tab5::Hit::D60:
+        period_ = 60;
+        break;
+      case tab5::Hit::Refresh:
+        if (static_cast<int32_t>(now - rateLimitUntil_) >= 0)
+          refreshRequested_ = true;
+        break;
+      case tab5::Hit::Page:
+        if (tab5::visibleRows(selection_.current(), board_.extraUS).pageCount() > 1)
+          page_ = (page_ + 1) % tab5::visibleRows(selection_.current(), board_.extraUS).pageCount();
+        break;
+      case tab5::Hit::Diagnostic:
+        diagnostic_ = !diagnostic_;
+        if (diagnostic_)
+          drawDiagnostic();
+        else
+          redraw();
+        return;
+      case tab5::Hit::Row: {
+        tab5::Symbol sym;
+        auto rows = tab5::visibleRows(selection_.current(), board_.extraUS);
+        if (rows.at(page_, target.index, sym))
+          selection_.choose(sym, now);
+        page_ = 0;
+        break;
+      }
+      default:
+        break;
+    }
+    redraw();
+  }
+#if MIRUBA_HAS_KEYBOARD
+  bool beginKeyboard() {
+    auto cfg = keyboard_.config();
+    cfg.mode = m5::unit::tab5_keyboard::Mode::HID;
+    cfg.start_periodic = true;
+    cfg.irq_pin = 50;
+    keyboard_.config(cfg);
+    Wire.end();
+    if (!Wire.begin(0, 1, keyboard_.component_config().clock))
+      return false;
+    return units_.add(keyboard_, Wire) && units_.begin();
+  }
+  void keyboardAction(uint8_t key, uint32_t now) {
+    tab5::Symbol symbol;
+    bool selected = true;
+    switch (key) {
+      case 0x1e:
+        symbol = tab5::Symbol::N225;
+        break;
+      case 0x1f:
+        symbol = tab5::Symbol::TOPX;
+        break;
+      case 0x20:
+        symbol = tab5::Symbol::GSPC;
+        break;
+      case 0x21:
+        symbol = tab5::Symbol::IXIC;
+        break;
+      case 0x22:
+        symbol = tab5::Symbol::SOX;
+        break;
+      case 0x23:
+        symbol = tab5::Symbol::VIX;
+        break;
+      case 0x24:
+        symbol = tab5::Symbol::USDJPY;
+        break;
+      case 0x25:
+        symbol = tab5::Symbol::DJI;
+        break;
+      case 0x26:
+        symbol = tab5::Symbol::NDX;
+        break;
+      case 0x27:
+        symbol = tab5::Symbol::NYFANG;
+        break;
+      case 0x29:
+        selection_.reset();
+        page_ = 0;
+        break;
+      case 0x2c:
+        selection_.toggle();
+        break;
+      case 0x15:
+        refreshRequested_ = true;
+        break;
+      case 0x0c:
+        diagnostic_ = !diagnostic_;
+        break;
+      case 0x50:
+        period_ = period_ == 5 ? 20 : period_ == 20 ? 60 : 5;
+        break;
+      case 0x4f:
+        period_ = period_ == 60 ? 20 : period_ == 20 ? 5 : 60;
+        break;
+      default:
+        selected = false;
+        break;
+    }
+    if (selected && key >= 0x1e && key <= 0x27) {
+      if (board_.quoteIndex(symbol) >= 0)
+        selection_.choose(symbol, now);
+      page_ = 0;
+    }
+    if (selected)
+      redraw();
+  }
+#endif
+ public:
+  void begin() {
+    auto cfg = M5.config();
+    M5.begin(cfg);
+    M5.setTouchButtonHeightByRatio(100);
+    Serial.begin(115200);
+    auto& d = M5.Display;
+    if (d.height() > d.width())
+      d.setRotation(3);
+    d.setBrightness(brightness_);
+    d.fillScreen(bg);
+    WiFi.setPins(GPIO_NUM_12, GPIO_NUM_13, GPIO_NUM_11, GPIO_NUM_10, GPIO_NUM_9, GPIO_NUM_8,
+                 GPIO_NUM_15);
+#if MIRUBA_HAS_KEYBOARD
+    hasKeyboard_ = beginKeyboard();
+#endif
+    loadConfig();
+    d.setBrightness(brightness_);
+    appliedBrightness_ = brightness_;
+    configMutex_ = xSemaphoreCreateMutex();
+    networkQueue_ = xQueueCreate(1, sizeof(NetworkMessage*));
+    if (configured_ && networkQueue_ && configMutex_)
+      xTaskCreatePinnedToCore(networkTaskEntry, "miruba-net", 32768, this, 1, &networkTask_,
+                              tskNO_AFFINITY);
+    selection_.market(board_.focus);
+    if (configured_)
+      redraw();
+    else
+      drawDiagnostic();
+  }
+  void tick(uint32_t now) {
+    M5.update();
+    updateBrightness(now);
+    auto detail = M5.Touch.getDetail();
+    serviceUSB(now);
+    if (usbWindow_ && static_cast<int32_t>(now - usbUntil_) >= 0) {
+      usbWindow_ = false;
+      nonce_[0] = 0;
+      clearPending_ = false;
+      clearHolding_ = false;
+    }
+#if MIRUBA_HAS_KEYBOARD
+    if (hasKeyboard_) {
+      units_.update();
+      for (int i = 0; i < 16 && !keyboard_.empty(); ++i) {
+        const auto event = keyboard_.oldest();
+        keyboard_.discard();
+        if (event.type == m5::unit::tab5_keyboard::EventType::Hid && event.hid.keycode)
+          keyboardAction(event.hid.keycode, now);
+      }
+    }
+#endif
+    if (detail.isPressed() && !swallowTouch_) {
+      if (M5.Touch.getCount() != 1) {
+        touchWasDown_ = false;
+        clearHolding_ = false;
+        touchTarget_ = {tab5::Hit::None, -1};
+      } else if (!touchWasDown_ && dimmed_) {
+        wakeUntil_ = now + 60000;
+        updateBrightness(now);
+        swallowTouch_ = true;
+      } else if (!touchWasDown_) {
+        touchX_ = detail.x;
+        touchY_ = detail.y;
+        lastTouch_ = now;
+        touchTarget_ = tab5::hit(touchX_, touchY_);
+        touchMain_ = selection_.current();
+        touchPage_ = page_;
+        touchExtra_ = board_.extraUS;
+        touchWasDown_ = true;
+        clearHolding_ =
+            clearPending_ && diagnostic_ && tab5::Rect{560, 640, 168, 64}.has(touchX_, touchY_);
+        if (clearHolding_)
+          clearHoldStarted_ = now;
+      }
+    } else if (!detail.isPressed() && swallowTouch_) {
+      swallowTouch_ = false;
+    } else if (touchWasDown_) {
+      touchWasDown_ = false;
+      const auto endTarget = tab5::hit(detail.x, detail.y);
+      const bool sameTarget = endTarget.hit == touchTarget_.hit &&
+                              endTarget.index == touchTarget_.index &&
+                              std::abs(detail.x - touchX_) <= 18 && std::abs(detail.y - touchY_) <= 18;
+      if (clearHolding_) {
+        if (clearPending_ && diagnostic_ && sameTarget &&
+            tab5::Rect{560, 640, 168, 64}.has(detail.x, detail.y) && now - clearHoldStarted_ >= 5000)
+          finishClear();
+        clearHolding_ = false;
+      } else if (now - lastTouch_ >= 30 && now - lastTouch_ <= 700 && sameTarget &&
+                 touchMain_ == selection_.current() && touchPage_ == page_ &&
+                 touchExtra_ == board_.extraUS)
+        handleTap(detail.x, detail.y, now);
+      touchTarget_ = {tab5::Hit::None, -1};
+    }
+    if (configured_ && !networkTask_ && networkQueue_ && configMutex_)
+      xTaskCreatePinnedToCore(networkTaskEntry, "miruba-net", 32768, this, 1, &networkTask_,
+                              tskNO_AFFINITY);
+    if (networkQueue_ && !touchWasDown_) {
+      NetworkMessage* message = nullptr;
+      if (xQueueReceive(networkQueue_, &message, 0) == pdTRUE && message) {
+        if (message->configGeneration == configGeneration_) {
+          strlcpy(status_, message->status, sizeof(status_));
+          if (message->clearBoard) {
+            board_ = tab5::Board{};
+            selection_.reset();
+            page_ = 0;
+          }
+          if (message->retryAfter)
+            rateLimitUntil_ = now + message->retryAfter * 1000u;
+          if (message->hasBoard) {
+            time_t utc = 0;
+            time(&utc);
+            if (tab5::acceptsBoard(board_, message->board, utc)) {
+              auto previous = selection_.current();
+              board_ = message->board;
+              pollInterval_ = board_.pollSeconds;
+              selection_.market(board_.focus);
+              if (previous != selection_.current())
+                page_ = 0;
+            } else {
+              strlcpy(status_, "BOARD REJECTED", sizeof(status_));
+            }
+          }
+        }
+        delete message;
+        redraw();
+      }
+    }
+    selection_.tick(now);
+    if (now - lastClock_ >= 1000) {
+      lastClock_ = now;
+      if (diagnostic_)
+        drawDiagnostic();
+      else
+        drawHeader();
+    }
+  }
+};
+}  // namespace miruba

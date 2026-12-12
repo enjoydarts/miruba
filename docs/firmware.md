@@ -1,0 +1,76 @@
+# M5Stack Tab5 firmware
+
+Miruba targets the Tab5 ESP32-P4 application processor. The standard build supports touch. The A164 build adds the optional M5Stack Unit Keyboard.
+
+## Build
+
+Install [Arduino CLI 1.4.1](https://github.com/arduino/arduino-cli/releases/tag/v1.4.1) and the development dependencies from [CONTRIBUTING.md](../CONTRIBUTING.md). From the repository root:
+
+```sh
+python3 tools/arduino.py setup --locked --keyboard
+make probe probe-a164 fw fw-a164
+```
+
+The outputs are under `build/Tab5Probe`, `build/Tab5Probe-a164`, `build/MirubaTab5`, and `build/MirubaTab5-a164`. Each contains the board identifier used for that build.
+
+The locked build uses the M5Stack Tab5 board definition with the `prev3` chip setting, 16 MB flash, and PSRAM enabled. Check the detected target and its revision before uploading. Review the board package's menu settings when building for a different silicon revision.
+
+The product uses the board core's public CA bundle by default. For a private HTTPS test endpoint, place the test CA's **public certificate** in `firmware/MirubaTab5/src/TrustAnchor.local.hpp`, then rebuild. The file is ignored by Git. The test endpoint's certificate must match the provisioned DNS hostname.
+
+```cpp
+#define MIRUBA_LOCAL_TRUST_ANCHOR
+inline constexpr char MirubaTestRootCA[] = R"PEM(-----BEGIN CERTIFICATE-----
+REPLACE_WITH_THE_PUBLIC_CA_PEM_BODY
+-----END CERTIFICATE-----
+)PEM";
+```
+
+## Back up the device
+
+Use a data-capable USB-C cable. Compare `python3 tools/arduino.py list` before and after attaching the device. Place the Tab5 in download mode using its documented button sequence, then confirm the re-enumerated port. Substitute that specific port in the following commands.
+
+```sh
+export PORT=/dev/cu.usbmodemREPLACE_ME
+python3 -m pip install 'esptool>=5,<6'
+python3 -m esptool --chip esp32p4 -p "$PORT" flash-id
+umask 077
+mkdir -p backups
+BACKUP="backups/tab5-p4-$(date +%Y%m%d-%H%M%S).bin"
+python3 -m esptool --chip esp32p4 -p "$PORT" read-flash 0 ALL "$BACKUP"
+wc -c "$BACKUP"
+shasum -a 256 "$BACKUP" > "$BACKUP.sha256"
+```
+
+Confirm the backup size against the device's detected flash size. Flash protection can affect whether a backup can be read or restored. Keep copies and serial logs private. See the [Tab5 hardware guide](https://docs.m5stack.com/en/core/Tab5) and [esptool commands](https://docs.espressif.com/projects/esptool/en/latest/esp32p4/esptool/basic-commands.html).
+
+## Upload and diagnose
+
+Close serial monitors, confirm the selected port, and start with the probe.
+
+```sh
+SKETCH=Tab5Probe
+OUT="$PWD/build/$SKETCH"
+arduino-cli --config-file .board/arduino-cli.yaml upload \
+  --fqbn "$(cat "$OUT/selected-fqbn.txt")" --port "$PORT" \
+  --build-path "$OUT" "firmware/$SKETCH"
+python3 tools/arduino.py list
+python3 tools/arduino.py monitor --port "$PORT"
+```
+
+Adjust `OUT` to the corresponding `-a164` directory for a keyboard build. Verify the display, touch at all four corners, flash and PSRAM values, and cold boot with no attached monitor. Close the monitor before using `python3 tools/probe_wifi.py --port "$PORT"` on a temporary 2.4 GHz test network.
+
+After the probe checks, repeat the upload command with `SKETCH=MirubaTab5` and its matching output. To recover, return the P4 to download mode and upload a known-good build for that unit. For the factory firmware use the official image for the hardware revision. Keep the matching app, bootloader, partition binaries, and board identifier together.
+
+## Provision over USB
+
+The device needs a reachable HTTPS origin, a trusted TLS certificate, an issued device token, and a 2.4 GHz Wi-Fi network. Register the hostname and optional port, for example `https://miruba.example.com:8443`. The firmware appends `/v1/board`.
+
+```sh
+python3 tools/provision.py --port "$PORT"
+```
+
+Use the USB setup screen on first boot or open the USB provisioning window from device information. The tool prompts for the token and Wi-Fi passphrases without echoing them. Automation can pass `--file` with a local JSON file owned by the current user and saved with mode `0600`. Use [the example](../config/device.example.json) as a template and replace all sample credentials. Run provisioning over a trusted local USB connection.
+
+To clear settings, open the USB provisioning window and run `python3 tools/provision.py --port "$PORT" --clear`. When prompted, hold the device's USB setup control for five seconds and release it. Revoke the old token on the server before handing the device to a new owner.
+
+For final validation on hardware, use the replay scenes to check manual selection, pinning, historical chart ranges, Wi-Fi recovery, TLS rejection, revoked credentials, and overnight brightness. Record results by hardware revision and repeat on the optional keyboard variant if used.

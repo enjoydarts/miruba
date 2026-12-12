@@ -1,0 +1,33 @@
+{
+  "arduino_cli": "arduino-cli  Version: 1.4.1 Commit: e39419312 Date: 2026-01-19T16:13:01Z",
+  "core": "m5stack:esp32@3.3.10",
+  "fqbn": "m5stack:esp32:m5stack_tab5",
+  "libraries": {
+    "ArduinoJson": "7.4.3",
+    "M5GFX": "0.3.1",
+    "M5HAL": "0.1.4",
+    "M5Unified": "0.3.1",
+    "M5Unit-KEYBOARD": "0.1.0",
+    "M5UnitUnified": "0.6.5",
+    "M5Utility": "0.3.1"
+  },
+  "menus": {
+    "CDCOnBoot": "cdc",
+    "CPUFreq": "360",
+    "ChipVariant": "prev3",
+    "DFUOnBoot": "default",
+    "DebugLevel": "none",
+    "EraseFlash": "none",
+    "FlashFreq": "80",
+    "FlashMode": "qio",
+    "FlashSize": "16M",
+    "JTAGAdapter": "default",
+    "MSCOnBoot": "default",
+    "PSRAM": "enabled",
+    "PartitionScheme": "default",
+    "USBMode": "hwcdc",
+    "UploadMode": "default",
+    "UploadSpeed": "921600"
+  },
+  "package_index": "https://static-cdn.m5stack.com/resource/arduino/package_m5stack_index.json"
+}

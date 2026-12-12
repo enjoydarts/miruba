@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "url": "https://miruba.example.com",
+  "token": "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+  "wifi": [
+    {
+      "ssid": "REPLACE_ME",
+      "password": "REPLACE_ME"
+    }
+  ],
+  "brightness": 98,
+  "night": true
+}
