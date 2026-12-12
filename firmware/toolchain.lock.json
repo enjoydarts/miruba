@@ -1,5 +1,8 @@
 {
-  "arduino_cli": "arduino-cli  Version: 1.4.1 Commit: e39419312 Date: 2026-01-19T16:13:01Z",
+  "arduino_cli": {
+    "commit": "e39419312",
+    "version": "1.4.1"
+  },
   "core": "m5stack:esp32@3.3.10",
   "fqbn": "m5stack:esp32:m5stack_tab5",
   "libraries": {

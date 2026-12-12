@@ -29,6 +29,12 @@ def cli(*args,read=False):
     cmd=["arduino-cli","--config-file",str(CFG),*args]
     if read:return subprocess.check_output(cmd,text=True)
     subprocess.run(cmd,check=True)
+
+def arduino_cli_identity():
+    version=json.loads(cli("version","--format","json",read=True))
+    # Release binaries for different architectures can have different build times.
+    return {"version":version["VersionString"],"commit":version["Commit"]}
+
 def installed_libraries():
     data=json.loads(cli("lib","list","--json",read=True))
     rows=data.get("installed_libraries",[]) if isinstance(data,dict) else []
@@ -38,7 +44,7 @@ def installed_libraries():
         if library.get("name") in LOCK_LIBRARIES:installed[library["name"]]=library.get("version")
     return installed
 def verify_locked(lock,fqbn,core,keyboard):
-    cli_version=cli("version",read=True).strip()
+    cli_version=arduino_cli_identity()
     if cli_version!=lock.get("arduino_cli"):
         raise ValueError(f"Arduino CLI differs from lock: expected {lock.get('arduino_cli')}, found {cli_version}")
     if core!=lock.get("core") or fqbn!=lock.get("fqbn"):
@@ -155,7 +161,7 @@ def main():
         details=json.loads((LAB/"details.json").read_text())
         menus={option["option"]:next((value["value"] for value in option.get("values",[]) if value.get("selected")),None)
                for option in details.get("config_options",[])}
-        result={"arduino_cli":cli("version",read=True).strip(),"package_index":INDEX,"core":core,"fqbn":fqbn,"menus":menus,"libraries":libraries}
+        result={"arduino_cli":arduino_cli_identity(),"package_index":INDEX,"core":core,"fqbn":fqbn,"menus":menus,"libraries":libraries}
         for flavor in ("Tab5Probe","Tab5Probe-a164","MirubaTab5","MirubaTab5-a164"):
             build=ROOT/"build"/flavor
             if not (build/"build.log").exists():

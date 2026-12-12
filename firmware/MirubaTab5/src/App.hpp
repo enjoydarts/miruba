@@ -1,15 +1,15 @@
 #pragma once
 
 #include <Arduino.h>
-#include <HTTPClient.h>
 #include <M5Unified.h>
 #include <WiFi.h>
-#include <WiFiClientSecure.h>
 #include <Wire.h>
 #include <esp_heap_caps.h>
 #include <mbedtls/base64.h>
 #include <time.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <new>
 #include <string>
@@ -73,8 +73,8 @@ class App {
   uint8_t jsonPayload_[ConfigStore::PayloadLimit + 1]{};
   uint32_t lastClock_ = 0;
   uint32_t lastTouch_ = 0;
-  volatile uint16_t pollInterval_ = 300;
-  volatile bool refreshRequested_ = false;
+  uint32_t lastManualRefresh_ = 0;
+  std::atomic<bool> refreshRequested_{false};
   int page_ = 0;
   int period_ = 5;
   int brightness_ = 98;
@@ -88,10 +88,7 @@ class App {
   tab5::Symbol touchMain_ = tab5::Symbol::GSPC;
   int touchPage_ = 0;
   bool touchExtra_ = false;
-  char origin_[161]{};
-  char token_[44]{};
   char status_[32] = "CONFIG REQUIRED";
-  tab5::Quote demoQuote_{};
 #if MIRUBA_HAS_KEYBOARD
   m5::unit::UnitUnified units_;
   m5::unit::UnitTab5Keyboard keyboard_;
@@ -187,8 +184,6 @@ class App {
     const auto loaded = configStore_.load(config_);
     configured_ = loaded == ConfigStore::Load::Active || loaded == ConfigStore::Load::Fallback;
     if (configured_) {
-      strlcpy(origin_, config_.origin, sizeof(origin_));
-      strlcpy(token_, config_.token, sizeof(token_));
       brightness_ = config_.brightness;
       dim_ = config_.night;
     }
@@ -207,8 +202,6 @@ class App {
     board_ = tab5::Board{};
     selection_.reset();
     page_ = 0;
-    strlcpy(origin_, config_.origin, sizeof(origin_));
-    strlcpy(token_, config_.token, sizeof(token_));
     brightness_ = config_.brightness;
     dim_ = config_.night;
   }
@@ -216,7 +209,8 @@ class App {
     if (configMutex_)
       xSemaphoreTake(configMutex_, portMAX_DELAY);
     volatile uint8_t* bytes = reinterpret_cast<volatile uint8_t*>(&config_);
-    for (size_t i = 0; i < sizeof(config_); ++i) bytes[i] = 0;
+    for (size_t i = 0; i < sizeof(config_); ++i)
+      bytes[i] = 0;
     ++configGeneration_;
     if (configMutex_)
       xSemaphoreGive(configMutex_);
@@ -226,10 +220,6 @@ class App {
     board_ = tab5::Board{};
     selection_.reset();
     page_ = 0;
-    volatile char* origin = origin_;
-    for (size_t i = 0; i < sizeof(origin_); ++i) origin[i] = 0;
-    volatile char* token = token_;
-    for (size_t i = 0; i < sizeof(token_); ++i) token[i] = 0;
   }
   uint32_t copyConfig(DeviceConfig& copy) {
     if (configMutex_)
@@ -526,19 +516,19 @@ class App {
     }
   }
   void makeNonce(uint32_t now) {
-    for (int i = 0; i < 16; ++i) snprintf(nonce_ + i * 2, 3, "%02x", unsigned(esp_random() & 0xff));
+    for (int i = 0; i < 16; ++i)
+      snprintf(nonce_ + i * 2, 3, "%02x", unsigned(esp_random() & 0xff));
     nonce_[32] = 0;
     nonceAt_ = now;
   }
   void clearInput() {
     volatile char* p = inputLine_;
-    for (size_t i = 0; i < sizeof(inputLine_); ++i) p[i] = 0;
+    for (size_t i = 0; i < sizeof(inputLine_); ++i)
+      p[i] = 0;
     inputLength_ = 0;
     inputOverflow_ = false;
   }
-  void serialReply(const char* code) {
-    Serial.printf("TAB5 ERR %s\n", code);
-  }
+  void serialReply(const char* code) { Serial.printf("TAB5 ERR %s\n", code); }
   bool acceptSet(uint32_t now) {
     if (inputOverflow_ || !usbWindow_ || !nonce_[0] || now - nonceAt_ > 60000)
       return false;
@@ -562,32 +552,38 @@ class App {
     }
     memcpy(encodedPayload_, encoded, encodedLength);
     size_t pad = (4 - encodedLength % 4) % 4;
-    while (pad--) encodedPayload_[encodedLength++] = '=';
+    while (pad--)
+      encodedPayload_[encodedLength++] = '=';
     encodedPayload_[encodedLength] = 0;
     size_t decoded = 0;
     if (mbedtls_base64_decode(jsonPayload_, sizeof(jsonPayload_) - 1, &decoded,
                               reinterpret_cast<const uint8_t*>(encodedPayload_), encodedLength) != 0 ||
         decoded > ConfigStore::PayloadLimit) {
       volatile uint8_t* wipePayload = jsonPayload_;
-      for (size_t i = 0; i < sizeof(jsonPayload_); ++i) wipePayload[i] = 0;
+      for (size_t i = 0; i < sizeof(jsonPayload_); ++i)
+        wipePayload[i] = 0;
       volatile char* wipeEncoded = encodedPayload_;
-      for (size_t i = 0; i < sizeof(encodedPayload_); ++i) wipeEncoded[i] = 0;
+      for (size_t i = 0; i < sizeof(encodedPayload_); ++i)
+        wipeEncoded[i] = 0;
       Serial.println("TAB5 ERR FORMAT");
       return true;
     }
     DeviceConfig candidate;
     auto saved = configStore_.save(jsonPayload_, decoded, candidate);
     volatile uint8_t* wipePayload = jsonPayload_;
-    for (size_t i = 0; i < sizeof(jsonPayload_); ++i) wipePayload[i] = 0;
+    for (size_t i = 0; i < sizeof(jsonPayload_); ++i)
+      wipePayload[i] = 0;
     volatile char* wipeEncoded = encodedPayload_;
-    for (size_t i = 0; i < sizeof(encodedPayload_); ++i) wipeEncoded[i] = 0;
+    for (size_t i = 0; i < sizeof(encodedPayload_); ++i)
+      wipeEncoded[i] = 0;
     if (saved != ConfigStore::Save::OK) {
       serialReply(saved == ConfigStore::Save::Storage ? "STORAGE" : "INVALID");
       return true;
     }
     publishConfig(candidate);
     volatile uint8_t* secret = reinterpret_cast<volatile uint8_t*>(&candidate);
-    for (size_t i = 0; i < sizeof(candidate); ++i) secret[i] = 0;
+    for (size_t i = 0; i < sizeof(candidate); ++i)
+      secret[i] = 0;
     usbWindow_ = false;
     nonce_[0] = 0;
     clearPending_ = false;
@@ -672,17 +668,39 @@ class App {
     if (xQueueSend(queue, &next, 0) != pdTRUE)
       delete next;
   }
-  static void networkTaskEntry(void* context) {
-    static_cast<App*>(context)->networkLoop();
+  static void networkTaskEntry(void* context) { static_cast<App*>(context)->networkLoop(); }
+  static uint32_t nextPollSeconds(const tab5::Board& board, int64_t now) {
+    if (board.replay)
+      return board.pollSeconds;
+    const int64_t jstMidnight = 86400 - (now + 9 * 3600) % 86400;
+    int64_t wait = std::min<int64_t>(board.pollSeconds, jstMidnight + 1);
+    for (const auto* market : {&board.jp, &board.us}) {
+      if (market->nextAt > now)
+        wait = std::min(wait, market->nextAt - now + 1);
+    }
+    return static_cast<uint32_t>(std::max<int64_t>(5, wait));
   }
+
+  void requestRefresh(uint32_t now) {
+    if (rateLimitUntil_ && static_cast<int32_t>(now - rateLimitUntil_) < 0)
+      return;
+    if (lastManualRefresh_ && now - lastManualRefresh_ < 10000)
+      return;
+    lastManualRefresh_ = now;
+    refreshRequested_ = true;
+  }
+
   void networkLoop() {
-    while (!configured_) vTaskDelay(pdMS_TO_TICKS(1000));
+    while (!configured_)
+      vTaskDelay(pdMS_TO_TICKS(1000));
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
     unsigned wifiIndex = 0;
     uint32_t delaySeconds = 5;
     uint32_t observedGeneration = 0;
     bool authPaused = false;
+    uint32_t doNotSendBefore = 0;
+    uint32_t lastRequestStarted = 0;
     static NetworkMessage message;
     DeviceConfig deviceConfig{};
     uint8_t* response =
@@ -701,12 +719,15 @@ class App {
         wifiIndex = 0;
         delaySeconds = 5;
         authPaused = false;
+        doNotSendBefore = 0;
         WiFi.disconnect(false, false);
       }
-      if (authPaused) {
+      if (authPaused || deviceConfig.wifiCount == 0 ||
+          (doNotSendBefore != 0 && static_cast<int32_t>(millis() - doNotSendBefore) < 0)) {
         vTaskDelay(pdMS_TO_TICKS(250));
         continue;
       }
+      doNotSendBefore = 0;
       if (WiFi.status() != WL_CONNECTED) {
         WiFi.disconnect(false, false);
         if (deviceConfig.wifiCount) {
@@ -727,18 +748,24 @@ class App {
         }
         delaySeconds = 5;
         configTzTime("JST-9", "pool.ntp.org", "time.google.com");
-        started = millis();
-        time_t utc = 0;
-        while (utc < 1700000000 && millis() - started < 15000) {
-          time(&utc);
+      }
+      if (time(nullptr) < 1700000000) {
+        const uint32_t started = millis();
+        while (time(nullptr) < 1700000000 && WiFi.status() == WL_CONNECTED &&
+               millis() - started < 15000) {
           vTaskDelay(pdMS_TO_TICKS(100));
         }
-        if (utc < 1700000000) {
+        if (time(nullptr) < 1700000000) {
           report(message, "TIME NOT SYNCED", networkQueue_);
-          vTaskDelay(pdMS_TO_TICKS(60000));
+          doNotSendBefore = millis() + 60000;
           continue;
         }
       }
+      if (lastRequestStarted && millis() - lastRequestStarted < 5000) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        continue;
+      }
+      lastRequestStarted = millis();
       FetchResult fetch = fetchBoard(deviceConfig, response, 32768);
       bool fetchOkay = false;
       bool forceRateWait = false;
@@ -777,11 +804,17 @@ class App {
         report(message, "BAD JSON", networkQueue_);
       if (!fetchOkay && waitSeconds < 300)
         delaySeconds = std::min<uint32_t>(delaySeconds * 2, 300);
-      const uint16_t seconds = fetchOkay ? (pollInterval_ ? pollInterval_ : 300) : uint16_t(waitSeconds);
-      for (uint32_t passed = 0; passed < uint32_t(seconds) * 10 && WiFi.status() == WL_CONNECTED &&
-                                (forceRateWait || !refreshRequested_);
-           ++passed)
+      if (forceRateWait) {
+        doNotSendBefore = millis() + waitSeconds * 1000;
+        refreshRequested_ = false;
+        continue;
+      }
+      const uint32_t seconds = fetchOkay ? nextPollSeconds(message.board, time(nullptr)) : waitSeconds;
+      for (uint32_t passed = 0;
+           passed < seconds * 10 && WiFi.status() == WL_CONNECTED && !refreshRequested_.load();
+           ++passed) {
         vTaskDelay(pdMS_TO_TICKS(100));
+      }
       refreshRequested_ = false;
     }
     heap_caps_free(response);
@@ -829,8 +862,7 @@ class App {
         period_ = 60;
         break;
       case tab5::Hit::Refresh:
-        if (static_cast<int32_t>(now - rateLimitUntil_) >= 0)
-          refreshRequested_ = true;
+        requestRefresh(now);
         break;
       case tab5::Hit::Page:
         if (tab5::visibleRows(selection_.current(), board_.extraUS).pageCount() > 1)
@@ -910,7 +942,7 @@ class App {
         selection_.toggle();
         break;
       case 0x15:
-        refreshRequested_ = true;
+        requestRefresh(now);
         break;
       case 0x0c:
         diagnostic_ = !diagnostic_;
@@ -965,6 +997,8 @@ class App {
       drawDiagnostic();
   }
   void tick(uint32_t now) {
+    if (rateLimitUntil_ && static_cast<int32_t>(now - rateLimitUntil_) >= 0)
+      rateLimitUntil_ = 0;
     M5.update();
     updateBrightness(now);
     auto detail = M5.Touch.getDetail();
@@ -1049,7 +1083,6 @@ class App {
             if (tab5::acceptsBoard(board_, message->board, utc)) {
               auto previous = selection_.current();
               board_ = message->board;
-              pollInterval_ = board_.pollSeconds;
               selection_.market(board_.focus);
               if (previous != selection_.current())
                 page_ = 0;
