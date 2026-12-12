@@ -1,21 +1,26 @@
 PYTHON ?= python3
 GO ?= go
+NPM ?= npm
 
-.PHONY: check-kit server test integration setup-fw test-config prepare-fw probe probe-a164 fw fw-a164 verify release
+.PHONY: check-kit server test integration legacy-compare setup-fw test-config prepare-fw probe probe-a164 fw fw-a164 verify release
 
 check-kit:
 	$(PYTHON) tools/check.py
 
 server:
-	mkdir -p build
-	cd server && $(GO) build -trimpath -o ../build/marketd ./cmd/marketd
+	cd server && $(NPM) run build
 
 test:
-	cd server && $(GO) test -race ./... && $(GO) vet ./...
+	cd server && $(NPM) run typecheck && $(NPM) test
 	$(MAKE) check-kit
 
-integration: server
+integration:
 	$(PYTHON) tools/integration.py
+
+legacy-compare:
+	mkdir -p build
+	cd server && $(GO) build -trimpath -o ../build/marketd ./cmd/marketd
+	$(PYTHON) tools/integration_legacy.py
 
 setup-fw:
 	$(PYTHON) tools/arduino.py setup --locked --keyboard
@@ -41,7 +46,7 @@ fw: prepare-fw
 fw-a164: prepare-fw
 	$(PYTHON) tools/arduino.py build --locked --sketch firmware/MirubaTab5 --keyboard
 
-verify: test integration test-config probe probe-a164 fw fw-a164
+verify: server test integration test-config probe probe-a164 fw fw-a164
 
 release: verify
 	$(PYTHON) tools/release.py

@@ -1,46 +1,96 @@
-# Operating Miruba
+# Operations
 
-Start with `replay` and a private network. The service stores device registrations and market state in SQLite. The [environment example](../config/server.env.example) documents local defaults.
+Miruba runs as one TypeScript Cloudflare Worker with a Miruba-only D1 database. `fetch()` serves the device API and `scheduled()` runs market collection. The Worker does not need an external VM or always-on process. The `replay` environment is the default; it uses synthetic fixtures, local D1, no provider credentials, and no Cron trigger.
 
-## Run with Docker Compose
+## Local development and administration
 
-From the checkout root, build and start a fresh replay instance. The example binds Caddy to loopback. The app container has a separate internal HTTP listener.
-
-```sh
-export COMPOSE_FILE=deploy/compose.yaml
-export COMPOSE_PROJECT_NAME=miruba-replay
-export MARKET_HOST=localhost
-
-docker compose config --quiet
-docker compose build app
-docker compose run --rm app check-config
-docker compose run --rm app migrate
-docker compose run --rm app device add --label desk
-docker compose up -d
-docker compose exec app /app/marketd status --json
-```
-
-For a device, use a reachable origin with DNS and a certificate trusted by its firmware. Set `MARKET_HOST` to the provisioned hostname and `MARKET_HTTP_BIND` to the desired local interface. For local certificate testing use a test CA and a hostname matching the certificate's subject alternative name. Caddy's example forwards only `/v1/board` and removes request fields from runtime logs. [Caddy logging reference](https://caddyserver.com/docs/caddyfile/options#log)
-
-## Device credentials
-
-`marketd device add --label desk` writes the new ID to standard error and the token to standard output. Save the token when it is created. Provision that token only on its designated device. `marketd device list` shows existing registrations. Use `marketd device revoke --id ID` when decommissioning or replacing a device.
-
-## Live collection
-
-Use an isolated Compose project and database for live operation. Set `MARKET_MODE=live`, configure the provider credential files and daily budgets, and start with the `daily` schedule. Keep credentials in a private Compose override and expose them as read-only files readable by UID 10001. The file environment variables inside the container must point to the corresponding mount destinations.
+Use Node.js 24 or later. Install dependencies and start the local Worker from the repository root:
 
 ```sh
-marketd check-config
-marketd sync --dry-run
-marketd sync --due
-marketd status --json
+cd server
+npm ci
+npx cf d1 migrations apply 00000000-0000-4000-8000-000000000001 --local --mode replay --dir migrations
+npm run dev
 ```
 
-Check the provider's permitted symbols, observation delay, daily quota, permitted use, and redistribution terms for your account. Provision only the credentials and quotas you intend to use. Keep the exchange calendars current. Markets without calendar coverage have an unknown session.
+The local server uses the `replay` mode and local D1. Apply local migrations before first use as shown above. Run `npm run admin -- check-config` to inspect settings. Admin operations default to local replay; they do not expose a public management API. Never point a local replay token or database at a live environment.
 
-## Backup and recovery
+Create a device registration and securely retain the one-time token printed by the command:
 
-`marketd backup --out PATH` creates a new checked SQLite copy and reports its SHA-256 digest. Store backups privately and periodically rehearse recovery in a separate directory. With Compose, use a new path under `/backup` and preserve the digest separately.
+```sh
+npm run admin -- devices add --label desk
+npm run admin -- devices list
+npm run admin -- devices revoke --id DEVICE_ID
+```
 
-For recovery, stop the public proxy and collection, save the current state directory including SQLite sidecars, and restore a verified backup to a fresh directory. Inspect the schema and integrity before repointing the service. Apply all revocations made after the backup. If you cannot reconstruct that history, revoke all restored registrations and issue replacement tokens. Set `MARKET_COLLECTION_PAUSED=true` on the restored live instance while checking status and reconciling actual provider usage and remaining daily budget. Verify health, authentication, and display before resuming live collection.
+The token is displayed only at creation. Provision it only on its designated Tab5. For an integration fixture, create a temporary local registration with `devices add --label integration` and pass the returned token to the local test process through its environment; revoke the registration after the test. Do not commit tokens or paste them into shell history.
+
+### Prepare a live device credential offline
+
+To prepare a credential for a future live database without connecting to Cloudflare, run:
+
+```sh
+npm run admin -- devices prepare --label desk --output /private/tmp/miruba-device.sql
+```
+
+The command creates the SQL file exclusively with mode `0600`; it refuses to overwrite an existing path. The file contains a single device insert with the UUID, label, UTC issue time, and SHA-256 token hash. The raw random token is printed once to stdout and is never written to the SQL file. Save that token in the approved device provisioning channel. Treat the SQL file as private too, and inspect it before any later use.
+
+When a live account operation is separately approved, verify the selected Cloudflare profile and exact D1 UUID first. Set `CF_PROFILE` to the intended profile name and `MIRUBA_LIVE_D1_ID` to the dedicated live database UUID. Confirm the identity with `npx cf auth whoami --profile "$CF_PROFILE"`. Apply the prepared insert only to that authenticated live D1 target using its SQL console. Check the database UUID displayed in the console against `MIRUBA_LIVE_D1_ID`, review the statement, and verify the new device ID. Keep the SQL and token out of shell arguments, logs, tickets, and source control.
+
+To revoke a live device in a separately approved operation, first review the account and target, then use the idempotent D1 update below. It preserves the original revocation time if repeated. `--dry-run` only validates the request and does not change the database:
+
+```sh
+npx cf auth whoami --profile "$CF_PROFILE"
+npx cf d1 query "$MIRUBA_LIVE_D1_ID" --mode live --profile "$CF_PROFILE" --sql "UPDATE devices SET revoked_s=COALESCE(revoked_s,strftime('%s','now')) WHERE device_id='DEVICE_UUID'" --dry-run
+```
+
+After reviewing the selected profile, UUID, and dry-run output, an operator may repeat the same command without `--dry-run`.
+
+Administrative commands also include:
+
+```sh
+npm run admin -- sync --dry-run
+npm run admin -- sync --due --mode live
+npm run admin -- status
+```
+
+`sync --dry-run` prints planned work without contacting a provider. `sync --due --mode live` targets the local live database and requires `MARKET_COLLECTION_PAUSED=false`, a positive quota, and provider credentials in the process environment. It passes through the same D1 budget reservation as Cron. This admin script has no remote mode. Any future remote operation must name its target explicitly. Keep upstream URL query strings, credentials, and tokens out of logs and traces.
+
+## Live configuration
+
+Live and replay must use separate Workers, D1 databases, and device tokens. Configure EODHD and J-Quants credentials as Cloudflare Workers Secrets. Keep calendar and symbol configuration in the build. Confirm provider account permissions, eligible instruments, quota costs, latency, and redistribution terms before enabling collection. The UTC Cron Trigger evaluates collection once per minute. Market calendars, session state, due schedules, retry state, and remaining provider budget determine whether a request is sent.
+
+Check the selected account's per-invocation D1 and Workers limits against the planned initial backfill, including pagination and the optional additional US symbols. Measure the first live runs while collection is supervised. [D1 limits](https://developers.cloudflare.com/d1/platform/limits/) · [Workers limits](https://developers.cloudflare.com/workers/platform/limits/)
+
+No production resource is created or changed by the local development steps. Before an eventual deployment, an operator must explicitly choose the Cloudflare account, verify the existing `miruba.app` zone and DNS records, and attach only the API hostname (`api.miruba.app`). Do not change the root domain. Follow the current project configuration and official `cf` CLI help for resource operations; do not use Wrangler for this project. Review the planned resource and target before each remote operation.
+
+After approval for the real account, prepare the live configuration from `server/`:
+
+1. Confirm the Cloudflare account with `npx cf auth whoami --profile "$CF_PROFILE"`. Confirm the existing `miruba.app` zone and the API hostname. Create or select the dedicated D1 database after reviewing `npx cf d1 create --name miruba-live --profile "$CF_PROFILE" --dry-run`.
+2. Export `MIRUBA_LIVE_D1_ID` with that database's UUID. Review `npx cf d1 migrations apply "$MIRUBA_LIVE_D1_ID" --mode live --profile "$CF_PROFILE" --dir migrations --dry-run` before applying migrations.
+3. Prepare a private JSON secrets file for the Worker. Supply EODHD credentials and, when enabling its quota, the optional J-Quants key. Use the file with `--secrets-file` when deploying the version.
+4. Export `MIRUBA_CUSTOM_DOMAIN=api.miruba.app`. Keep `MARKET_COLLECTION_PAUSED=true` for the initial version. Review `npx cf deploy --mode live --profile "$CF_PROFILE" --dry-run --no-provision` before deploying. Set the quota and schedule and enable collection only after verifying the provider account and configuration.
+5. Verify health, authentication, board freshness, provider budget, and identity-encoded fixed-length responses through the API hostname. Repeat the Tab5 acceptance runs on the registered device.
+
+The configuration declares one live Cron at `* * * * *`, the dedicated D1 binding, and an optional Custom Domain for the API hostname. The local replay mode declares neither a Cron nor a Custom Domain. [Cloudflare project configuration](https://developers.cloudflare.com/cf/projects/cloudflare-config/) · [Workers Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)
+
+
+## Secrets, migration, and database care
+
+Use Workers Secrets for `EODHD_API_TOKEN` and `JQUANTS_API_KEY`; do not store keys in source, ordinary variables, command-line arguments, fixtures, or diagnostics. Remote secrets and database commands must target a named live resource explicitly. Never run a local admin command against live mode by accident.
+
+`server/migrations/0001_init.sql` is the initial D1 schema. Do not edit an already-applied migration; add a new numbered migration. Use D1's batch API for related multi-statement writes. Keep the former SQLite schema's meanings and retention policy when migrating data. If the repository contains legacy data, generate migration SQL from a copy only; compare per-symbol counts, recent closes, revoked devices, and current-day provider reservations in a separate verification database before planning a cutover. Stop the old collector before applying a final delta to avoid double collection. For a new installation, start with an empty D1 database.
+
+For a copied legacy SQLite database, prepare an offline import with `python3 tools/migrate_legacy.py /path/to/legacy-copy.sqlite3 --output /private/path/miruba-import.sql.private`. Use a migrated, empty verification D1 as the target, keep collection paused, and compare symbols, bars, quotes, revoked devices, and provider usage before considering cutover. The generated import SQL includes the bounded board cache, so verify its cache generation and timestamps alongside source rows. Do not point the importer or its output at a live database.
+
+Do not run operational SQL directly on a production database without an explicit target and reviewed change. D1 migrations, remote export, restore, and account actions are not part of ordinary local checks.
+
+## Monitoring and recovery
+
+For later live operation, review Worker CPU time and failures, D1 read/write counts, provider-specific actual reservations, and last successful collection. Keep secrets and provider details out of logs. Retry state is durable in D1; budget reservations count even when the upstream outcome is unknown.
+
+Plan scheduled D1 exports to a private R2 bucket and retain seven daily and four weekly generations. Rehearse recovery by importing an export into a separate D1 database and verifying source data, the board cache, device revocations, and provider usage. For an approved live Time Travel operation, pause collection and capture the current bookmark with `npx cf d1 time-travel get-bookmark "$MIRUBA_LIVE_D1_ID" --profile "$CF_PROFILE"`. Time Travel restores the selected database in place. Review the exact database and historical bookmark with `npx cf d1 time-travel restore "$MIRUBA_LIVE_D1_ID" --bookmark "$RECOVERY_BOOKMARK" --profile "$CF_PROFILE" --dry-run`. After restoring, reconcile revocations and current-day provider usage before resuming collection. Use Worker version rollback separately to revert application code. [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/)
+
+## Legacy output comparison
+
+When comparing with a previous marketd/SQLite build, use an isolated copy of its database and compare the same fixed clock, market calendar, provider fixtures, and symbol configuration. Compare normalized upstream observations, daily close series, session/focus state, rounded `price_e4` and `change_bp`, API JSON, authentication/expiry behavior, and provider-call budgets. Keep the legacy build read-only and stop its collector during cutover. Never use a production database as the comparison copy.

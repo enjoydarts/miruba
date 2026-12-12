@@ -1,13 +1,10 @@
-"""Exercise marketd over real loopback HTTP with isolated replay databases."""
+"""Check real HTTP framing and Tab5 decoder compatibility against local Workers/D1."""
 import contextlib
-import datetime
-import hashlib
 import http.client
 import json
 import os
-import shutil
+import signal
 import socket
-import sqlite3
 import subprocess
 import tempfile
 import time
@@ -16,234 +13,185 @@ from pathlib import Path
 from jsonschema import Draft202012Validator, FormatChecker
 
 ROOT = Path(__file__).resolve().parents[1]
-MARKETD = Path(os.environ.get("MIRUBA_MARKETD", ROOT / "build" / "marketd")).resolve()
+SERVER = ROOT / "server"
+CF = SERVER / "node_modules" / ".bin" / "cf"
+REPLAY_ID = "00000000-0000-4000-8000-000000000001"
+LIVE_ID = "00000000-0000-4000-8000-000000000002"
 SCENES = ("morning", "tokyo", "lunch", "partial", "us", "weekend")
-OPENAPI = json.loads((ROOT / "contracts" / "openapi.json").read_text(encoding="utf-8"))
-BOARD_VALIDATOR = Draft202012Validator(
-    {"components": OPENAPI["components"], "$ref": "#/components/schemas/Board"},
+CONTRACT = json.loads((ROOT / "contracts/openapi.json").read_text(encoding="utf-8"))
+VALIDATOR = Draft202012Validator(
+    {"components": CONTRACT["components"], "$ref": "#/components/schemas/Board"},
     format_checker=FormatChecker(),
 )
 
 
-def env_for(db, scene, port):
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if not key.startswith(("MARKET_", "EODHD_", "JQUANTS_"))
-    }
-    env.update(
-        MARKET_MODE="replay",
-        MARKET_REPLAY=scene,
-        MARKET_DB=str(db),
-        MARKET_CONFIG=str(ROOT / "config"),
-        MARKET_LISTEN=f"127.0.0.1:{port}",
-    )
-    return env
-
-
-def cli(env, *args):
+def cli(env, *args, stdin=None):
     return subprocess.run(
-        [str(MARKETD), *args],
-        env=env,
-        cwd=ROOT,
-        check=True,
-        capture_output=True,
-        text=True,
+        args, env=env, cwd=SERVER, check=True, capture_output=True, text=True, input=stdin,
     ).stdout.strip()
 
 
 def request(port, path, token=None, method="GET"):
     headers = {"Accept-Encoding": "identity"}
-    if token is not None:
+    if token:
         headers["Authorization"] = f"Bearer {token}"
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
     try:
         conn.request(method, path, headers=headers)
-        res = conn.getresponse()
-        body = res.read()
-        return res.status, res.headers, body
+        result = conn.getresponse()
+        return result.status, result.headers, result.read()
     finally:
         conn.close()
 
 
-def expect(port, path, status, token=None, method="GET"):
-    actual, headers, body = request(port, path, token, method)
-    assert actual == status, (path, method, actual)
+def expect(port, path, expected, token=None, method="GET"):
+    status, headers, body = request(port, path, token, method)
+    assert status == expected, (path, method, expected, status)
     assert headers["Content-Type"].startswith("application/json")
     assert int(headers["Content-Length"]) == len(body)
-    return headers, body
-
-
-def free_port():
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+    assert headers["Content-Encoding"] in (None, "identity")
+    assert headers["Cache-Control"] == "private, no-store, no-transform"
+    return body
 
 
 @contextlib.contextmanager
-def running_server(env, port, token):
+def worker(env, mode="replay"):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
     with tempfile.TemporaryFile() as log, subprocess.Popen(
-        [str(MARKETD), "serve"], cwd=ROOT, env=env, stdout=log, stderr=log,
+        [CF, "dev", "--mode", mode, "--", "--host", "127.0.0.1", "--port", str(port), "--strictPort"],
+        env=env, cwd=SERVER, stdout=log, stderr=log, start_new_session=True,
     ) as server:
         try:
-            deadline = time.monotonic() + 10
-            while True:
+            deadline = time.monotonic() + 30
+            ready = False
+            while time.monotonic() < deadline:
                 if server.poll() is not None:
-                    raise RuntimeError(f"marketd stopped with exit code {server.returncode}")
+                    break
                 try:
-                    if request(port, "/readyz")[0] == 200:
-                        break
+                    ready = request(port, "/readyz")[0] == 200
                 except OSError:
-                    pass
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("marketd did not become ready")
-                time.sleep(0.05)
-            yield
+                    ready = False
+                if ready:
+                    break
+                time.sleep(0.1)
+            else:
+                ready = False
+            if ready:
+                yield port
+                return
+            log.seek(0)
+            raise RuntimeError("Local Worker did not become ready\n" + log.read().decode(errors="replace"))
         finally:
             if server.poll() is None:
-                server.terminate()
+                os.killpg(server.pid, signal.SIGTERM)
             try:
-                server.wait(timeout=16)
+                server.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                server.kill()
+                os.killpg(server.pid, signal.SIGKILL)
                 server.wait()
-                raise
-        log.seek(0)
-        logs = log.read()
-        assert token.encode() not in logs
-        assert b"price_e4" not in logs
-    assert server.returncode == 0, server.returncode
 
 
-def test_scene(dirpath, decoder, scene):
-    port = free_port()
-    db = dirpath / f"{scene}.sqlite3"
-    env = env_for(db, scene, port)
-    cli(env, "check-config")
-    cli(env, "migrate")
-    token = cli(env, "device", "add", "--label", "integration")
-    assert len(token) == 43
-    cli(env, "migrate")
-    with sqlite3.connect(db) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone() == (1,)
-        device_id, = conn.execute("SELECT device_id FROM devices").fetchone()
-    with running_server(env, port, token):
-        expect(port, "/healthz", 200)
-        expect(port, "/v1/board", 401)
-        expect(port, "/v1/board", 401, "invalid")
-        headers, body = expect(port, "/v1/board", 200, token)
-        assert "no-store" in headers["Cache-Control"]
-        assert headers["Content-Encoding"] in (None, "identity")
+def admin(env, *args):
+    return cli(env, "node", "scripts/admin.ts", *args)
+
+
+def max_live_board(env, state, folder, decoder):
+    live = dict(env, MARKET_COLLECTION_PAUSED="true", MARKET_EXTRA_US="true",
+                EODHD_API_TOKEN="synthetic-no-upstream")
+    cli(live, str(CF), "d1", "migrations", "apply", LIVE_ID, "--local", "--mode", "live",
+        "--persist-to", str(state), "--dir", "migrations")
+    fixture = """
+    WITH RECURSIVE days(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM days WHERE i<60),
+      symbols(symbol) AS (VALUES ('N225'),('TOPX'),('GSPC'),('IXIC'),('SOX'),('VIX'),
+        ('USDJPY'),('DJI'),('NDX'),('NYFANG'))
+    UPDATE board_state SET generation=1, generated_s=unixepoch(), payload_json=json_object(
+      'bars', (SELECT json_group_array(json_object('symbol', symbol,
+        'trading_day', date('now', '-' || i || ' days'), 'close_e4', 999999999000 - i,
+        'fetched_s', unixepoch() - 1800, 'source', 'eodhd')) FROM days CROSS JOIN symbols),
+      'quotes', json_array(), 'states', json_array()) WHERE singleton=1
+    """
+    seed = folder / "seed-live.mjs"
+    helper = json.dumps((SERVER / "scripts/local-d1.ts").as_uri())
+    seed.write_text(f"""
+    import {{ readFileSync }} from 'node:fs';
+    import {{ withLocalD1 }} from {helper};
+    await withLocalD1('live', db => db.prepare(readFileSync(0, 'utf8')).run());
+    """, encoding="utf-8")
+    cli(live, "node", str(seed), stdin=fixture)
+    token = admin(live, "devices", "add", "--mode", "live", "--label", "integration-live")
+    with worker(live, mode="live") as port:
+        body = expect(port, "/v1/board", 200, token)
         assert len(body) <= 32768
-        board = json.loads(body)
-        BOARD_VALIDATOR.validate(board)
-        fixture = ROOT / "fixtures" / "board" / f"{scene}.json"
-        assert board == json.loads(fixture.read_text(encoding="utf-8")), scene
-        board_file = dirpath / f"{scene}-board.json"
-        board_file.write_bytes(body)
-        decoded = subprocess.check_output(
-            [str(decoder), str(board_file), "800", "120"], text=True,
-        )
-        assert decoded.startswith(f"{board['focus']}, "), decoded
-        if scene == "tokyo":
-            assert decoded.splitlines() == [
-                "N225, 52,364.00, +0.30% mode=replay", "selected=TOPX",
-            ], decoded
-        expect(port, "/unknown", 404)
-        expect(port, "/v1/board", 405, token, "POST")
-        if scene == "tokyo":
-            expect(port, "/v1/board", 200, token)
-            expect(port, "/v1/board", 200, token)
-            throttle, _ = expect(port, "/v1/board", 429, token)
-            assert int(throttle["Retry-After"]) > 0
-            backup = dirpath / "backup.sqlite3"
-            cli(env, "backup", "--out", str(backup))
-            original = hashlib.sha256(backup.read_bytes()).digest()
-            with sqlite3.connect(backup) as conn:
-                assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-            with contextlib.suppress(subprocess.CalledProcessError):
-                cli(env, "backup", "--out", str(backup))
-                raise AssertionError("Backup overwrote an existing path")
-            assert hashlib.sha256(backup.read_bytes()).digest() == original
-        cli(env, "device", "revoke", "--id", device_id)
-        expect(port, "/v1/board", 401, token)
-    if scene == "tokyo":
-        restored_db = dirpath / "restored.sqlite3"
-        shutil.copyfile(backup, restored_db)
-        restore_port = free_port()
-        restore_env = env_for(restored_db, scene, restore_port)
-        cli(restore_env, "device", "revoke", "--id", device_id)
-        replacement = cli(restore_env, "device", "add", "--label", "restored")
-        with running_server(restore_env, restore_port, replacement):
-            expect(restore_port, "/v1/board", 401, token)
-            expect(restore_port, "/v1/board", 200, replacement)
-    print(f"Go replay {scene}: OK")
-
-
-def test_paused_live(dirpath, decoder):
-    port = free_port()
-    db = dirpath / "paused-live.sqlite3"
-    env = env_for(db, "tokyo", port)
-    env.update(
-        MARKET_MODE="live",
-        MARKET_COLLECTION_PAUSED="true",
-        MARKET_EXTRA_US="true",
-        MARKET_EOD_UNITS_DAY="1",
-        EODHD_API_TOKEN="synthetic-never-sent",
-    )
-    cli(env, "migrate")
-    token = cli(env, "device", "add", "--label", "pause-test")
-    with contextlib.suppress(subprocess.CalledProcessError):
-        cli(env, "sync", "--due")
-        raise AssertionError("Paused collection allowed a manual sync")
-    with running_server(env, port, token):
-        _, body = expect(port, "/v1/board", 200, token)
-        board = json.loads(body)
-        BOARD_VALIDATOR.validate(board)
-        assert board["mode"] == "live" and len(board["quotes"]) == 10
-        assert all(quote["kind"] == "missing" for quote in board["quotes"])
-        board_file = dirpath / "paused-live.json"
-        board_file.write_bytes(body)
-        output = subprocess.check_output([str(decoder), str(board_file)], text=True)
-        assert output.strip() == f"{board['focus']}, missing, -- mode=live"
-
-        today = datetime.datetime.now(datetime.timezone.utc).date()
-        fetched = int(time.time()) - 5
-        samples = [
-            (quote["id"], (today - datetime.timedelta(days=age)).isoformat(),
-             999999999000 - age, "eodhd", fetched)
-            for quote in board["quotes"] for age in range(1, 61)
-        ]
-        with sqlite3.connect(db) as conn:
-            conn.executemany("INSERT INTO bars VALUES (?, ?, ?, ?, ?)", samples)
-        _, body = expect(port, "/v1/board", 200, token)
-        assert len(body) <= 32768
-        populated = json.loads(body)
-        BOARD_VALIDATOR.validate(populated)
-        assert all(len(quote["series"]) == 60 for quote in populated["quotes"])
-        board_file.write_bytes(body)
-        output = subprocess.check_output([str(decoder), str(board_file)], text=True)
-        assert output.startswith(f"{populated['focus']}, ")
-        board_file.write_bytes(body.ljust(32769, b" "))
-        refused = subprocess.run([str(decoder), str(board_file)], capture_output=True)
-        assert refused.returncode == 1
-    with sqlite3.connect(db) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM job_attempts").fetchone() == (0,)
-    print("Go paused live with no provider calls, 10 x 60 bars and size rejection: OK")
+        model = json.loads(body)
+        VALIDATOR.validate(model)
+        assert model["mode"] == "live" and len(model["quotes"]) == 10
+        assert all(len(quote["series"]) == 60 for quote in model["quotes"])
+        path = folder / "maximum.json"
+        path.write_bytes(body)
+        assert subprocess.check_output([decoder, path], text=True).startswith(f"{model['focus']}, ")
+        path.write_bytes(body.ljust(32769, b" "))
+        assert subprocess.run([decoder, path], capture_output=True).returncode == 1
+    print("Worker paused live, 10 x 60 bars, fixed length and decoder bound: OK")
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="miruba-integration-") as directory:
-        dirpath = Path(directory)
-        decoder = dirpath / "decode_board"
-        subprocess.run(
-            [os.getenv("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
-             str(ROOT / "tools" / "decode_board.cpp"), "-o", str(decoder)],
-            check=True,
-        )
+    # No production settings, keys, or system proxy are needed for the replay runs.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("MARKET_", "MIRUBA_", "EODHD_", "JQUANTS_", "CLOUDFLARE_"))}
+    env["CLOUDFLARE_SEND_METRICS"] = "false"
+    with tempfile.TemporaryDirectory(prefix="miruba-d1-integration-") as tmp:
+        folder = Path(tmp)
+        state = folder / "state"
+        env["MIRUBA_STATE_DIR"] = str(state)
+        migration = (str(CF), "d1", "migrations", "apply", REPLAY_ID, "--local",
+                     "--persist-to", str(state), "--dir", "migrations")
+        cli(env, *migration)
+        token = admin(env, "devices", "add", "--label", "integration")
+        tokyo_token = admin(env, "devices", "add", "--label", "tokyo")
+        assert len(token) == 43
+        cli(env, *migration)
+
+        decoder = folder / "decode_board"
+        subprocess.run([
+            os.getenv("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
+            str(ROOT / "tools/decode_board.cpp"), "-o", str(decoder),
+        ], check=True)
+
         for scene in SCENES:
-            test_scene(dirpath, decoder, scene)
-        test_paused_live(dirpath, decoder)
+            scene_env = dict(env, MARKET_REPLAY=scene)
+            scene_token = tokyo_token if scene == "tokyo" else token
+            with worker(scene_env) as port:
+                expect(port, "/healthz", 200)
+                expect(port, "/v1/board", 401)
+                body = expect(port, "/v1/board", 200, scene_token)
+                assert len(body) <= 32768
+                board = json.loads(body)
+                VALIDATOR.validate(board)
+                assert board == json.loads((ROOT / f"fixtures/board/{scene}.json").read_text())
+                path = folder / f"{scene}.json"
+                path.write_bytes(body)
+                decoded = subprocess.check_output([decoder, path, "800", "120"], text=True)
+                assert decoded.startswith(f"{board['focus']}, ")
+                if scene == "tokyo":
+                    assert decoded.splitlines() == [
+                        "N225, 52,364.00, +0.30% mode=replay", "selected=TOPX",
+                    ]
+                    expect(port, "/v1/board", 200, scene_token)
+                    expect(port, "/v1/board", 200, scene_token)
+                    expect(port, "/v1/board", 429, scene_token)
+                    expect(port, "/v1/board?extra=1", 400, scene_token)
+                    expect(port, "/v1/board", 405, scene_token, "POST")
+                    expect(port, "/unknown", 404)
+                    records = json.loads(admin(env, "devices", "list"))
+                    device_id = next(row["device_id"] for row in records if row["label"] == "tokyo")
+                    admin(env, "devices", "revoke", "--id", device_id)
+                    admin(env, "devices", "revoke", "--id", device_id)
+                    expect(port, "/v1/board", 401, scene_token)
+                print(f"Worker replay {scene}: OK")
+        max_live_board(env, state, folder, decoder)
 
 
 if __name__ == "__main__":

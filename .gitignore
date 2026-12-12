@@ -23,3 +23,6 @@ dist/
 !.env.example
 firmware/MirubaTab5/src/generated/
 *.local.hpp
+node_modules/
+.cloudflare/
+.dev.vars*

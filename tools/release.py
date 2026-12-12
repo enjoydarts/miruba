@@ -75,7 +75,8 @@ def main():
                     target.write_text(log.replace(str(ROOT), "."), encoding="utf-8")
                 else:
                     shutil.copy2(file, target)
-        shutil.copy2(ROOT / "build" / "marketd", output)
+        shutil.copytree(ROOT / "server" / ".cloudflare" / "output" / "v1", output / "worker")
+        shutil.copytree(ROOT / "server" / "migrations", output / "migrations")
         shutil.copy2(ROOT / "firmware" / "toolchain.lock.json", output)
         shutil.copy2(ROOT / "docs" / "firmware.md", output)
         shutil.copy2(ROOT / "docs" / "dependencies.md", output)

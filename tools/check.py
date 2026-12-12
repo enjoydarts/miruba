@@ -68,17 +68,18 @@ assert bp(20001,20000)==1 and bp(19999,20000)==-1
 assert session("US",datetime.datetime.fromisoformat("2026-11-27T16:00:00+00:00"))["next_at"]=="2026-11-27T18:00:00Z"
 print(f"{len(dates)} market session cases and rounding: OK")
 db=sqlite3.connect(":memory:")
-db.executescript((ROOT/"storage/001_init.sql").read_text(encoding="utf-8"))
-assert db.execute("PRAGMA user_version").fetchone()==(1,)
-db.execute("INSERT INTO budget VALUES('eodhd','2026-12-11',0)")
-db.execute("INSERT INTO job_attempts VALUES('eodhd','daily','N225',0,0,'2026-12-11',1,1,NULL,'reserved')")
+db.execute("PRAGMA foreign_keys=ON")
+db.executescript((ROOT/"server/migrations/0001_init.sql").read_text(encoding="utf-8"))
+assert db.execute("SELECT generation FROM board_state").fetchone()==(0,)
+db.execute("INSERT INTO job_attempts VALUES('eodhd','daily','N225',0,0,0,'2026-12-11',1,1,NULL,'reserved')")
+assert db.execute("SELECT used FROM budget").fetchone()==(1,)
 for sql in ["INSERT INTO job_attempts SELECT * FROM job_attempts","INSERT INTO bars VALUES('TOPX','2026-12-11',-1,'jquants',1)","UPDATE budget SET used=-1"]:
     try:db.execute(sql)
     except sqlite3.IntegrityError:pass
     else:raise AssertionError(sql)
 assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
 db.close()
-print("SQLite migration, uniqueness, invalid close and quota guard: OK")
+print("D1 schema SQL, uniqueness, invalid close and quota accounting: OK")
 srv=ThreadingHTTPServer(("127.0.0.1",0),handler("tokyo",TEST_TOKEN))
 th=threading.Thread(target=srv.serve_forever,daemon=True);th.start()
 try:

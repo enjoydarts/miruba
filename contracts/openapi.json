@@ -11,8 +11,8 @@
       "description": "Local reference server for host testing"
     },
     {
-      "url": "http://127.0.0.1:8080",
-      "description": "Miruba development server"
+      "url": "http://127.0.0.1:5173",
+      "description": "Local Miruba Worker"
     },
     {
       "url": "https://api.miruba.app",

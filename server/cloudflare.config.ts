@@ -1,0 +1,46 @@
+import { bindings, defineConfig, triggers } from "cf/config";
+
+const replayId = "00000000-0000-4000-8000-000000000001";
+const liveLocalId = "00000000-0000-4000-8000-000000000002";
+
+export default defineConfig(({ mode }) => {
+  const live = mode === "live";
+  const liveId = process.env.MIRUBA_LIVE_D1_ID;
+  const domain = process.env.MIRUBA_CUSTOM_DOMAIN;
+  if (domain && (!live || domain !== "api.miruba.app" || !liveId)) {
+    throw new Error("Custom Domain requires live mode, api.miruba.app, and an explicit live database ID");
+  }
+  if (liveId && (!/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(liveId) ||
+                 liveId === replayId || liveId === liveLocalId)) {
+    throw new Error("MIRUBA_LIVE_D1_ID must identify the dedicated live database");
+  }
+  return {
+    worker: {
+      name: live ? "miruba-live" : "miruba-replay",
+      entrypoint: "./src/index.ts",
+      compatibilityDate: "2026-12-08",
+      workersDev: false,
+      previewUrls: false,
+      observability: {
+        enabled: true,
+        logs: { enabled: true, invocationLogs: false },
+        traces: { enabled: false },
+      },
+      domains: domain ? [domain] : [],
+      triggers: live ? [triggers.scheduled({ schedule: "* * * * *" })] : [],
+      env: {
+        DB: bindings.d1({ id: live ? liveId ?? liveLocalId : replayId }),
+        MARKET_MODE: bindings.text(live ? "live" : "replay"),
+        MARKET_REPLAY: bindings.text(process.env.MARKET_REPLAY ?? "tokyo"),
+        MARKET_SCHEDULE: bindings.text(process.env.MARKET_SCHEDULE ?? "daily"),
+        MARKET_EXTRA_US: bindings.text(process.env.MARKET_EXTRA_US ?? "false"),
+        MARKET_COLLECTION_PAUSED: bindings.text(process.env.MARKET_COLLECTION_PAUSED ?? "true"),
+        MARKET_EOD_UNITS_DAY: bindings.text(live ? process.env.MARKET_EOD_UNITS_DAY ?? "0" : "0"),
+        MARKET_JQ_REQUESTS_DAY: bindings.text(live ? process.env.MARKET_JQ_REQUESTS_DAY ?? "0" : "0"),
+        EODHD_API_TOKEN: live ? bindings.secret() : undefined,
+        JQUANTS_API_KEY: live && Number(process.env.MARKET_JQ_REQUESTS_DAY ?? 0) > 0
+          ? bindings.secret() : undefined,
+      },
+    },
+  };
+});

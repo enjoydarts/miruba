@@ -1,6 +1,6 @@
 # Board protocol
 
-Devices retrieve `GET /v1/board` with `Authorization: Bearer <token>`. The token encodes 32 random bytes using unpadded Base64URL. An optional `X-Tab5-Firmware` header contains 1–40 ASCII letters, digits, or characters from `._+-`. The endpoint accepts a GET with an empty body and no query string. A successful response is compact UTF-8 JSON with an explicit `Content-Length`, a 32,768-byte limit, and `Cache-Control: private, no-store`. Send `Accept-Encoding: identity`. The [OpenAPI schema](../contracts/openapi.json) specifies wire types.
+Devices retrieve `GET /v1/board` with `Authorization: Bearer <token>`. The token encodes 32 random bytes using unpadded Base64URL. An optional `X-Tab5-Firmware` header contains 1–40 ASCII letters, digits, or characters from `._+-`. The endpoint accepts a GET with an empty body and no query string. A successful response is compact UTF-8 JSON with an explicit `Content-Length`, a 32,768-byte limit, and `Cache-Control: private, no-store, no-transform`. Send `Accept-Encoding: identity`. The [OpenAPI schema](../contracts/openapi.json) specifies wire types.
 
 Board data comes as a single snapshot. Symbols use the order in [the symbol configuration](../config/symbols.json). The standard board has seven symbols and the extended board has ten. `focus` refers to a symbol in the response. Market dates belong to their exchange time zones. A known transition occurs after the board's generation time. An unknown transition has a null time.
 
@@ -19,4 +19,4 @@ Replay uses synthetic values and fixed scenario times. Live values identify thei
 | 500 | Internal error |
 | 503 | Service unavailable |
 
-The unauthenticated `/healthz` and `/readyz` endpoints are available on the service's internal interface. The example Caddy configuration exposes only the board endpoint.
+The unauthenticated `/healthz` and `/readyz` routes return generic health or readiness status. The Worker serves the board from a cached D1 generation and recalculates the clock, session, and freshness for each response.
