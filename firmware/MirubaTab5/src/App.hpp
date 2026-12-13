@@ -22,6 +22,7 @@
 #include "WifiSettings.hpp"
 #include "Favorites.hpp"
 #include "Weather.hpp"
+#include "JmaWeather.hpp"
 #include "generated/Board.hpp"
 #include "generated/Layout.hpp"
 #if MIRUBA_HAS_KEYBOARD
@@ -64,14 +65,21 @@ struct NetworkMessage {
   bool hasWeather = false;
   bool weatherFailed = false;
   WeatherData weather{};
+  bool hasJmaOverview = false;
+  bool jmaOverviewFailed = false;
+  JmaOverview jmaOverview{};
+  bool jmaChartReady = false;
+  bool jmaChartFailed = false;
+  uint32_t jmaChartLength = 0;
+  char jmaChartObservedAt[21]{};
   char status[32]{};
 };
 
 class App {
   enum class WifiWork { Idle, ScanRequested, ScanReady, ScanFailed, JoinRequested, Joined, JoinFailed, Restore };
-  enum class FavoriteWork : uint8_t { None, List, Search, Add, Remove, Quote, BackgroundSummary, Weather };
+  enum class FavoriteWork : uint8_t { None, List, Search, Add, Remove, Quote, BackgroundSummary, Weather, JmaOverview, JmaChart };
   enum class FavoritePage : uint8_t { Closed, List, Search, Results, Detail };
-  enum class WeatherPage : uint8_t { Current, Hourly, Daily };
+  enum class WeatherPage : uint8_t { Current, Hourly, Daily, JmaOverview, JmaChart };
 
   tab5::Selection selection_;
   tab5::Board board_;
@@ -102,6 +110,17 @@ class App {
   WeatherPage weatherPage_ = WeatherPage::Current;
   bool weatherLoaded_ = false;
   bool weatherFailed_ = false;
+  bool jmaOverviewLoaded_ = false;
+  bool jmaOverviewFailed_ = false;
+  bool jmaChartLoaded_ = false;
+  bool jmaChartFailed_ = false;
+  bool jmaChartDrawOk_ = false;
+  uint16_t jmaOverviewPage_ = 0;
+  uint8_t* jmaChartBuffers_[2]{};
+  std::atomic<uint8_t> jmaChartPublishedSlot_{0};
+  size_t jmaChartLength_ = 0;
+  char jmaChartObservedAt_[21]{};
+  JmaOverview jmaOverview_{};
   std::atomic<bool> weatherVisibleRequested_{false};
   enum class DrawLayout : uint8_t { Unknown, Setup, Diagnostic, Board, Weather, FavoriteModal, FavoriteDetail, Wifi };
   DrawLayout lastDrawLayout_ = DrawLayout::Unknown;
@@ -234,6 +253,19 @@ class App {
     gmtime_r(&local, &parts);
     snprintf(out, size, "%02d:%02d", parts.tm_hour, parts.tm_min);
   }
+  static void epochDateTimeText(int64_t epoch, char* out, size_t size) {
+    if (epoch <= 0) { snprintf(out, size, "--/-- --:--"); return; }
+    time_t local = static_cast<time_t>(epoch + 9 * 3600);
+    struct tm parts{};
+    gmtime_r(&local, &parts);
+    snprintf(out, size, "%02d/%02d %02d:%02d", parts.tm_mon + 1, parts.tm_mday,
+             parts.tm_hour, parts.tm_min);
+  }
+  static const char* windDirection(int degrees) {
+    static const char* const points[] = {"北", "北北東", "北東", "東北東", "東", "東南東", "南東", "南南東",
+                                         "南", "南南西", "南西", "西南西", "西", "西北西", "北西", "北北西"};
+    return points[((degrees + 11) % 360) / 22];
+  }
   static const char* eventName(tab5::SessionEvent event) {
     switch (event) {
       case tab5::SessionEvent::Open: return "開始";
@@ -355,6 +387,16 @@ class App {
     weather_ = WeatherData{};
     weatherLoaded_ = false;
     weatherFailed_ = false;
+    jmaOverviewLoaded_ = false;
+    jmaOverviewFailed_ = false;
+    jmaOverview_.valid = false;
+    jmaOverview_.text[0] = 0;
+    jmaOverviewPage_ = 0;
+    jmaChartLoaded_ = false;
+    jmaChartFailed_ = false;
+    jmaChartLength_ = 0;
+    jmaChartObservedAt_[0] = 0;
+    jmaChartDrawOk_ = false;
     weatherMode_ = false;
     weatherVisibleRequested_ = false;
     if (configMutex_)
@@ -868,15 +910,129 @@ class App {
 
   void drawWeatherTabs() {
     auto& d = M5.Display;
-    constexpr int xs[] = {40, 448, 856};
-    const char* labels[] = {"現在", "時間別", "週間"};
-    for (int i = 0; i < 3; ++i) {
+    constexpr int xs[] = {40, 280, 520, 760, 1000};
+    const char* labels[] = {"現在", "時間別", "週間", "概況", "天気図"};
+    for (int i = 0; i < 5; ++i) {
       const bool selected = static_cast<int>(weatherPage_) == i;
-      d.fillRoundRect(xs[i], 104, 384, 54, 12, selected ? selectedControl : panel);
+      d.fillRoundRect(xs[i], 104, 224, 54, 12, selected ? selectedControl : panel);
       d.setTextDatum(lgfx::textdatum_t::middle_center);
       d.setFont(&fonts::lgfxJapanGothic_24);
       d.setTextColor(selected ? bg : white, selected ? selectedControl : panel);
-      d.drawString(labels[i], xs[i] + 192, 131);
+      d.drawString(labels[i], xs[i] + 112, 131);
+    }
+  }
+
+  static bool nextJmaLine(const char* text, size_t length, size_t& offset, size_t& start,
+                         size_t& end, char* output, size_t outputSize) {
+    if (offset >= length || !output || outputSize < 2) return false;
+    start = offset;
+    size_t used = 0;
+    output[0] = 0;
+    auto& d = M5.Display;
+    while (offset < length) {
+      if (text[offset] == '\n') { ++offset; break; }
+      const unsigned char ch = static_cast<unsigned char>(text[offset]);
+      const size_t n = ch < 0x80 ? 1 : (ch & 0xE0) == 0xC0 ? 2 : (ch & 0xF0) == 0xE0 ? 3 : 4;
+      if (offset + n > length || used + n >= outputSize) break;
+      memcpy(output + used, text + offset, n);
+      output[used + n] = 0;
+      if (d.textWidth(output) > 1120 && used) break;
+      used += n;
+      offset += n;
+    }
+    if (offset == start && offset < length) ++offset;
+    end = offset;
+    return true;
+  }
+
+  void drawJmaOverviewPage() {
+    auto& d = M5.Display;
+    d.fillRoundRect(40, 194, 1198, 396, 16, panel);
+    d.setTextDatum(lgfx::textdatum_t::top_left);
+    d.setFont(&fonts::lgfxJapanGothic_24);
+    d.setTextColor(blue, panel);
+    d.drawString("気象庁 天気概況", 68, 212);
+    if (!jmaOverviewLoaded_) {
+      d.setFont(&fonts::lgfxJapanGothic_24);
+      d.setTextColor(jmaOverviewFailed_ ? amber : muted, panel);
+      d.drawString(jmaOverviewFailed_ ? "概況を取得できません" : "概況を取得しています", 68, 286);
+    } else if (!jmaOverview_.valid) {
+      d.setFont(&fonts::lgfxJapanGothic_24);
+      d.setTextColor(muted, panel);
+      d.drawString("この地域の天気概況はありません", 68, 286);
+    } else {
+      char issued[112], issuedTime[32];
+      epochDateTimeText(jmaOverview_.issuedAtEpoch, issuedTime, sizeof(issuedTime));
+      snprintf(issued, sizeof(issued), "%s  発表 %s JST", jmaOverview_.area, issuedTime);
+      d.setFont(&fonts::lgfxJapanGothic_16);
+      d.setTextColor(muted, panel);
+      drawFitted(issued, 68, 254, 1120);
+
+      const char* text = jmaOverview_.text;
+      const size_t length = strlen(text);
+      size_t lineCount = 0, offset = 0, start = 0, end = 0;
+      char scratchLine[256]{};
+      d.setFont(&fonts::lgfxJapanGothic_20);
+      while (nextJmaLine(text, length, offset, start, end, scratchLine, sizeof(scratchLine))) ++lineCount;
+      constexpr uint8_t linesPerPage = 8;
+      const uint16_t pageCount = std::max<uint16_t>(1, (lineCount + linesPerPage - 1) / linesPerPage);
+      jmaOverviewPage_ = std::min<uint16_t>(jmaOverviewPage_, pageCount - 1);
+      const size_t first = size_t(jmaOverviewPage_) * linesPerPage;
+      d.setTextColor(white, panel);
+      offset = 0;
+      for (size_t lineNo = 0; lineNo < first; ++lineNo)
+        if (!nextJmaLine(text, length, offset, start, end, scratchLine, sizeof(scratchLine))) break;
+      for (size_t lineNo = first; lineNo < lineCount && lineNo < first + linesPerPage; ++lineNo) {
+        if (!nextJmaLine(text, length, offset, start, end, scratchLine, sizeof(scratchLine))) break;
+        d.drawString(scratchLine, 68, 284 + int(lineNo - first) * 31);
+      }
+      char pageLabel[24];
+      snprintf(pageLabel, sizeof(pageLabel), "%u / %u", unsigned(jmaOverviewPage_ + 1), unsigned(pageCount));
+      d.setFont(&fonts::lgfxJapanGothic_16);
+      d.setTextColor(muted, panel);
+      d.setTextDatum(lgfx::textdatum_t::middle_center);
+      d.drawString(pageLabel, 640, 558);
+      drawBoardButton({72, 540, 190, 48}, "前へ", BoardIcon::Back, control, white);
+      drawBoardButton({1016, 540, 190, 48}, "次へ", BoardIcon::None, control, white);
+    }
+    drawBoardButton({1016, 204, 190, 46}, "更新", BoardIcon::Refresh, control, white);
+  }
+
+  void drawJmaChartPage() {
+    auto& d = M5.Display;
+    d.fillRoundRect(40, 166, 1198, 434, 16, panel);
+    drawBoardButton({1040, 170, 176, 44}, favoriteWork_ == FavoriteWork::JmaChart ? "取得中" : "更新",
+                    BoardIcon::Refresh, control, white);
+    jmaChartDrawOk_ = false;
+    const uint8_t publishedSlot = jmaChartPublishedSlot_.load(std::memory_order_acquire);
+    const uint8_t* chartBytes = jmaChartBuffers_[publishedSlot];
+    if (jmaChartLoaded_ && chartBytes && jmaChartLength_) {
+      const uint32_t width = (uint32_t(chartBytes[16]) << 24) | (uint32_t(chartBytes[17]) << 16) |
+                             (uint32_t(chartBytes[18]) << 8) | chartBytes[19];
+      const uint32_t height = (uint32_t(chartBytes[20]) << 24) | (uint32_t(chartBytes[21]) << 16) |
+                              (uint32_t(chartBytes[22]) << 8) | chartBytes[23];
+      if (width && height && width <= 2048 && height <= 2048) {
+        const float scale = std::min(1140.0f / width, 426.0f / height);
+        const int drawWidth = static_cast<int>(width * scale);
+        const int drawHeight = static_cast<int>(height * scale);
+        const int drawX = 640 - drawWidth / 2;
+        const int drawY = 166 + (434 - drawHeight) / 2;
+        d.setClipRect(48, 166, 1182, 434);
+        jmaChartDrawOk_ = d.drawPng(chartBytes, static_cast<uint32_t>(jmaChartLength_),
+                                    drawX, drawY, 0, 0, 0, 0, scale, scale);
+      }
+      d.clearClipRect();
+    } else {
+      d.setTextDatum(lgfx::textdatum_t::middle_center);
+      d.setFont(&fonts::lgfxJapanGothic_24);
+      d.setTextColor(jmaChartFailed_ ? amber : muted, panel);
+      d.drawString(jmaChartFailed_ ? "天気図を取得できません" : "天気図を取得しています", 640, 390);
+    }
+    if (jmaChartLoaded_ && !jmaChartDrawOk_) {
+      d.setTextDatum(lgfx::textdatum_t::middle_center);
+      d.setFont(&fonts::lgfxJapanGothic_24);
+      d.setTextColor(amber, panel);
+      d.drawString("天気図を表示できません", 640, 390);
     }
   }
 
@@ -884,7 +1040,7 @@ class App {
     auto& d = M5.Display;
     d.fillRect(24, 88, 1232, 536, bg);
     drawWeatherTabs();
-    if (!weatherLoaded_) {
+    if (!weatherLoaded_ && weatherPage_ <= WeatherPage::Daily) {
       d.setTextDatum(lgfx::textdatum_t::middle_center);
       d.setFont(&fonts::lgfxJapanGothic_32);
       d.setTextColor(weatherFailed_ ? amber : muted, bg);
@@ -892,6 +1048,27 @@ class App {
       return;
     }
     d.setTextDatum(lgfx::textdatum_t::top_left);
+    if (weatherPage_ == WeatherPage::JmaOverview) {
+      drawJmaOverviewPage();
+      d.setTextDatum(lgfx::textdatum_t::top_left);
+      d.setFont(&fonts::lgfxJapanGothic_16); d.setTextColor(muted, bg);
+      drawFitted("出典 気象庁　https://www.jma.go.jp/bosai/forecast/", 40, 608, 1150);
+      return;
+    }
+    if (weatherPage_ == WeatherPage::JmaChart) {
+      drawJmaChartPage();
+      char clock[32]{}, attribution[128]{};
+      if (jmaChartObservedAt_[0]) {
+        int64_t epoch = 0;
+        using namespace tab5::detail;
+        if (timestamp(jmaChartObservedAt_, epoch)) epochDateTimeText(epoch, clock, sizeof(clock));
+        snprintf(attribution, sizeof(attribution), "観測 %s JST　出典 気象庁　https://www.jma.go.jp/bosai/weather_map/",
+                 clock[0] ? clock : "--/-- --:--");
+      } else strlcpy(attribution, "出典 気象庁　https://www.jma.go.jp/bosai/weather_map/", sizeof(attribution));
+      d.setFont(&fonts::lgfxJapanGothic_16); d.setTextColor(muted, bg);
+      drawFitted(attribution, 40, 608, 1150);
+      return;
+    }
     d.setFont(&fonts::lgfxJapanGothic_16);
     d.setTextColor(weather_.status == WeatherData::Status::Unavailable ? amber : muted, bg);
     const char* state = weatherFailed_ ? "再取得に失敗。前回の情報を表示中" :
@@ -923,6 +1100,40 @@ class App {
         d.drawString(weatherDescription(weather_.current.weatherCode), 280, 368);
         d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(muted, panel);
         d.drawString(humidity, 280, 422);
+      char metricsLine[128];
+      if (weather_.current.hasWind || weather_.current.hasGust) {
+        char wind[24], gust[24];
+        if (weather_.current.hasWind)
+          snprintf(wind, sizeof(wind), "%.1f m/s %s", weather_.current.windMpsX10 / 10.0,
+                   weather_.current.hasWindDirection ? windDirection(weather_.current.windDirectionDeg) : "");
+        else strlcpy(wind, "--", sizeof(wind));
+        if (weather_.current.hasGust) snprintf(gust, sizeof(gust), "%.1f m/s", weather_.current.gustMpsX10 / 10.0);
+        else strlcpy(gust, "--", sizeof(gust));
+        snprintf(metricsLine, sizeof(metricsLine), "風 %s　突風 %s", wind, gust);
+        d.setFont(&fonts::lgfxJapanGothic_16); d.setTextColor(white, panel);
+        drawFitted(metricsLine, 68, 478, 370);
+      }
+      if (weather_.current.hasFeelsLike || weather_.current.hasPressure) {
+        char feels[20], pressure[24];
+        if (weather_.current.hasFeelsLike) snprintf(feels, sizeof(feels), "体感 %d°", weather_.current.feelsLikeC);
+        else strlcpy(feels, "体感 --", sizeof(feels));
+        if (weather_.current.hasPressure) snprintf(pressure, sizeof(pressure), "気圧 %d hPa", weather_.current.pressureHpa);
+        else strlcpy(pressure, "気圧 --", sizeof(pressure));
+        snprintf(metricsLine, sizeof(metricsLine), "%s　%s", feels, pressure);
+        d.setFont(&fonts::lgfxJapanGothic_16); d.setTextColor(white, panel);
+        drawFitted(metricsLine, 68, 510, 370);
+      }
+      if (weather_.current.hasPrecipitation || weather_.hourlyCount) {
+        char precipitation[24], probability[24];
+        if (weather_.current.hasPrecipitation)
+          snprintf(precipitation, sizeof(precipitation), "雨量 %.1f mm", weather_.current.precipitationMmX10 / 10.0);
+        else strlcpy(precipitation, "雨量 --", sizeof(precipitation));
+        if (weather_.hourlyCount) snprintf(probability, sizeof(probability), "降水確率 %u%%", weather_.hourly[0].precipitationPct);
+        else strlcpy(probability, "降水確率 --", sizeof(probability));
+        snprintf(metricsLine, sizeof(metricsLine), "%s　%s", precipitation, probability);
+        d.setFont(&fonts::lgfxJapanGothic_16); d.setTextColor(white, panel);
+        drawFitted(metricsLine, 68, 542, 370);
+      }
       } else {
         d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(muted, panel);
         d.drawString("現在の気象情報なし", 72, 358);
@@ -949,7 +1160,7 @@ class App {
       for (uint8_t i = 0; i < weather_.hourlyCount && i < 8; ++i) {
         const int x = 40 + (i % 4) * 300, y = 236 + (i / 4) * 174;
         const auto& hour = weather_.hourly[i];
-        d.fillRoundRect(x, y, 284, 154, 14, panel);
+        d.fillRoundRect(x, y, 284, 162, 14, panel);
         char timeLabel[8], temperature[20], rain[24];
         snprintf(timeLabel, sizeof(timeLabel), "%.*s", 5, hour.time + 11);
         snprintf(temperature, sizeof(temperature), "%d°", hour.temperatureC);
@@ -961,7 +1172,17 @@ class App {
         d.drawString(temperature, x + 112, y + 62);
         d.setFont(&fonts::lgfxJapanGothic_16); d.setTextColor(blue, panel);
         d.drawString(rain, x + 144, y + 100);
-        d.setTextColor(muted, panel); drawFitted(weatherDescription(hour.weatherCode), x + 144, y + 126, 120);
+        char details[48];
+        if (hour.hasMetrics) {
+          char humidity[16], wind[16];
+          if (hour.hasHumidity) snprintf(humidity, sizeof(humidity), "%u%%", hour.humidityPct);
+          else strlcpy(humidity, "--", sizeof(humidity));
+          if (hour.hasWind) snprintf(wind, sizeof(wind), "%.1f", hour.windMpsX10 / 10.0);
+          else strlcpy(wind, "--", sizeof(wind));
+          snprintf(details, sizeof(details), "湿度 %s  風 %s", humidity, wind);
+        }
+        else strlcpy(details, weatherDescription(hour.weatherCode), sizeof(details));
+        d.setTextColor(muted, panel); drawFitted(details, x + 144, y + 126, 120);
       }
       if (!weather_.hourlyCount) { d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(muted, bg); d.drawString("時間予報はありません", 40, 280); }
     } else {
@@ -984,7 +1205,10 @@ class App {
         d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(white, panel);
         d.drawString(temperature, x + 112, 490);
         d.setFont(&fonts::lgfxJapanGothic_16); d.setTextColor(muted, panel);
-        d.drawString(rain, x + 112, 526);
+        char dailyDetail[48];
+        if (day.hasMaxWind) snprintf(dailyDetail, sizeof(dailyDetail), "%s  風 %.1f m/s", rain, day.maxWindMpsX10 / 10.0);
+        else strlcpy(dailyDetail, rain, sizeof(dailyDetail));
+        drawFitted(dailyDetail, x + 112, 526, 200);
       }
       if (!weather_.dailyCount) { d.setTextDatum(lgfx::textdatum_t::top_left); d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(muted, bg); d.drawString("週間予報はありません", 40, 280); }
     }
@@ -1539,10 +1763,12 @@ class App {
       if (previous) {
         const bool hasNewFavoriteResult = next->hasFavorites || next->hasFavoriteQuote ||
                                           next->hasFavoriteSummary || next->favoriteRequestResult ||
-                                          next->hasWeather || next->weatherFailed;
+                                          next->hasWeather || next->weatherFailed || next->hasJmaOverview ||
+                                          next->jmaOverviewFailed || next->jmaChartReady || next->jmaChartFailed;
         const bool hasPreviousFavoriteResult = previous->hasFavorites || previous->hasFavoriteQuote ||
                                                previous->hasFavoriteSummary || previous->favoriteRequestResult ||
-                                               previous->hasWeather || previous->weatherFailed;
+                                               previous->hasWeather || previous->weatherFailed || previous->hasJmaOverview ||
+                                               previous->jmaOverviewFailed || previous->jmaChartReady || previous->jmaChartFailed;
         if (!hasNewFavoriteResult && hasPreviousFavoriteResult &&
             next->configGeneration == previous->configGeneration) {
           next->hasFavorites = previous->hasFavorites;
@@ -1558,6 +1784,14 @@ class App {
           next->hasWeather = previous->hasWeather;
           next->weatherFailed = previous->weatherFailed;
           next->weather = previous->weather;
+          next->hasJmaOverview = previous->hasJmaOverview;
+          next->jmaOverviewFailed = previous->jmaOverviewFailed;
+          next->jmaOverview = previous->jmaOverview;
+          next->jmaChartReady = previous->jmaChartReady;
+          next->jmaChartFailed = previous->jmaChartFailed;
+          next->jmaChartLength = previous->jmaChartLength;
+          std::memcpy(next->jmaChartObservedAt, previous->jmaChartObservedAt,
+                      sizeof(next->jmaChartObservedAt));
         }
         if (!next->hasBoard && previous->hasBoard) {
           next->hasBoard = true;
@@ -1924,6 +2158,20 @@ class App {
     refreshRequested_ = true;
   }
 
+  void requestJmaWork(FavoriteWork work) {
+    favoriteRequestGeneration_.fetch_add(1);
+    favoriteWork_ = work;
+    favoriteWorkRequested_ = work;
+    refreshRequested_ = true;
+    if (work == FavoriteWork::JmaOverview) {
+      jmaOverviewLoaded_ = false;
+      jmaOverviewFailed_ = false;
+    }
+    if (work == FavoriteWork::JmaChart) {
+      jmaChartFailed_ = false;
+    }
+  }
+
   void performFavoriteWork(const DeviceConfig& config, NetworkMessage& message,
                            uint8_t* response, uint32_t generation, bool replay,
                            uint32_t& doNotSendBefore) {
@@ -1955,7 +2203,13 @@ class App {
         strlcpy(path, "/v1/favorites/summary", sizeof(path));
         break;
       case FavoriteWork::Weather:
-        strlcpy(path, "/v1/weather", sizeof(path));
+        strlcpy(path, "/v1/weather/detailed", sizeof(path));
+        break;
+      case FavoriteWork::JmaOverview:
+        strlcpy(path, "/v1/weather/jma", sizeof(path));
+        break;
+      case FavoriteWork::JmaChart:
+        strlcpy(path, "/v1/weather/jma/chart", sizeof(path));
         break;
       case FavoriteWork::Search: {
         size_t at = strlcpy(path, "/v1/tickers?q=", sizeof(path));
@@ -1985,8 +2239,15 @@ class App {
       default:
         return;
     }
-    auto result = fetchApi(config, path, method, response, 32768,
-                           work == FavoriteWork::Weather ? 18000 : 5000);
+    char chartObservedAt[21]{};
+    const uint8_t chartStagingSlot = 1 - jmaChartPublishedSlot_.load(std::memory_order_acquire);
+    auto result = work == FavoriteWork::JmaChart
+        ? fetchApi(config, path, method, jmaChartBuffers_[chartStagingSlot], 262144, 18000,
+                   transport::ContentMode::Png, chartObservedAt)
+        : fetchApi(config, path, method, response, 32768,
+                   work == FavoriteWork::Weather || work == FavoriteWork::JmaOverview ? 18000 : 5000);
+    if (work == FavoriteWork::Weather && result.error == FetchError::None && result.status == 404)
+      result = fetchApi(config, "/v1/weather", HTTP_METHOD_GET, response, 32768, 18000);
     message.configGeneration = generation;
     message.favoriteGeneration = favoriteGeneration;
     message.hasFavorites = false;
@@ -1994,6 +2255,12 @@ class App {
     message.hasFavoriteQuote = false;
     message.hasWeather = false;
     message.weatherFailed = false;
+    message.hasJmaOverview = false;
+    message.jmaOverviewFailed = false;
+    message.jmaChartReady = false;
+    message.jmaChartFailed = false;
+    message.jmaChartLength = 0;
+    message.jmaChartObservedAt[0] = 0;
     message.retryAfter = 0;
     message.favoriteResultType = static_cast<uint8_t>(work);
     message.favoriteRequestResult = true;
@@ -2027,8 +2294,10 @@ class App {
       }
       strlcpy(message.status, result.status == 404 ? "TICKER NOT FOUND" :
               result.status == 429 ? "RATE LIMITED" : "FAVORITES ERROR", sizeof(message.status));
-      if (work == FavoriteWork::Weather) {
+      if (work == FavoriteWork::Weather || work == FavoriteWork::JmaOverview || work == FavoriteWork::JmaChart) {
         message.weatherFailed = true;
+        message.jmaOverviewFailed = work == FavoriteWork::JmaOverview;
+        message.jmaChartFailed = work == FavoriteWork::JmaChart;
         message.favoriteRequestResult = true;
         strlcpy(message.status, result.status == 429 ? "WEATHER RATE LIMITED" : "WEATHER ERROR",
                 sizeof(message.status));
@@ -2049,6 +2318,35 @@ class App {
       message.weatherFailed = !valid;
       message.favoriteRequestResult = true;
       if (!valid) strlcpy(message.status, "WEATHER BAD RESPONSE", sizeof(message.status));
+    } else if (work == FavoriteWork::JmaOverview) {
+      valid = parseJmaOverview(json, result.length, message.jmaOverview);
+      message.hasJmaOverview = valid;
+      message.jmaOverviewFailed = !valid;
+      message.favoriteRequestResult = true;
+      if (!valid) strlcpy(message.status, "JMA OVERVIEW BAD RESPONSE", sizeof(message.status));
+    } else if (work == FavoriteWork::JmaChart) {
+      const uint8_t* chartBytes = jmaChartBuffers_[chartStagingSlot];
+      valid = result.length >= 24 && result.length <= 262144 && chartBytes &&
+              chartBytes[0] == 0x89 && chartBytes[1] == 'P' &&
+              chartBytes[2] == 'N' && chartBytes[3] == 'G' && chartObservedAt[0] &&
+              chartBytes[12] == 'I' && chartBytes[13] == 'H' && chartBytes[14] == 'D' && chartBytes[15] == 'R';
+      if (valid) {
+        const uint32_t imageWidth = (uint32_t(chartBytes[16]) << 24) | (uint32_t(chartBytes[17]) << 16) |
+                                    (uint32_t(chartBytes[18]) << 8) | chartBytes[19];
+        const uint32_t imageHeight = (uint32_t(chartBytes[20]) << 24) | (uint32_t(chartBytes[21]) << 16) |
+                                     (uint32_t(chartBytes[22]) << 8) | chartBytes[23];
+        valid = imageWidth > 0 && imageWidth <= 2048 && imageHeight > 0 && imageHeight <= 2048;
+      }
+      message.jmaChartReady = valid;
+      message.jmaChartFailed = !valid;
+      message.jmaChartLength = valid ? static_cast<uint32_t>(result.length) : 0;
+      message.jmaChartObservedAt[0] = 0;
+      if (valid) {
+        message.jmaChartObservedAt[0] = chartObservedAt[0];
+        strlcpy(message.jmaChartObservedAt, chartObservedAt, sizeof(message.jmaChartObservedAt));
+      }
+      message.favoriteRequestResult = true;
+      if (!valid) strlcpy(message.status, "JMA CHART BAD RESPONSE", sizeof(message.status));
     } else if (work == FavoriteWork::BackgroundSummary) {
       valid = parseFavoriteSummary(json, result.length, message.favoriteSummary, message.favorites);
       message.hasFavoriteSummary = valid;
@@ -2065,14 +2363,19 @@ class App {
                                  message.favoriteQuote);
       message.hasFavoriteQuote = valid;
     }
-    report(message, valid ? (work == FavoriteWork::Weather ? "WEATHER ONLINE" : "ONLINE") :
-                           (work == FavoriteWork::Weather ? "WEATHER BAD RESPONSE" : "BAD FAVORITES"),
+    report(message, valid ? (work == FavoriteWork::Weather || work == FavoriteWork::JmaOverview || work == FavoriteWork::JmaChart ? "WEATHER ONLINE" : "ONLINE") :
+                           (work == FavoriteWork::Weather || work == FavoriteWork::JmaOverview || work == FavoriteWork::JmaChart ? "WEATHER BAD RESPONSE" : "BAD FAVORITES"),
            networkQueue_);
     message.hasFavorites = false;
     message.hasFavoriteSummary = false;
     message.hasFavoriteQuote = false;
     message.hasWeather = false;
     message.weatherFailed = false;
+    message.hasJmaOverview = false;
+    message.jmaOverviewFailed = false;
+    message.jmaChartReady = false;
+    message.jmaChartFailed = false;
+    message.jmaChartLength = 0;
     message.favoriteRequestResult = false;
   }
 
@@ -2446,6 +2749,7 @@ class App {
       favoriteViewingRequested_ = false;
       if (weatherMode_) {
         weatherFailed_ = false;
+        weatherPage_ = WeatherPage::Current;
         requestWeatherWork();
       } else {
         refreshRequested_ = true;
@@ -2458,10 +2762,34 @@ class App {
       return;
     }
     if (weatherMode_ && y >= 104 && y < 158) {
-      if (x >= 40 && x < 424) weatherPage_ = WeatherPage::Current;
-      else if (x >= 448 && x < 832) weatherPage_ = WeatherPage::Hourly;
-      else if (x >= 856 && x < 1240) weatherPage_ = WeatherPage::Daily;
+      if (x >= 40 && x < 264) weatherPage_ = WeatherPage::Current;
+      else if (x >= 280 && x < 504) weatherPage_ = WeatherPage::Hourly;
+      else if (x >= 520 && x < 744) weatherPage_ = WeatherPage::Daily;
+      else if (x >= 760 && x < 984) weatherPage_ = WeatherPage::JmaOverview;
+      else if (x >= 1000 && x < 1224) weatherPage_ = WeatherPage::JmaChart;
       else return;
+      if (weatherPage_ == WeatherPage::JmaOverview && !jmaOverviewLoaded_)
+        requestJmaWork(FavoriteWork::JmaOverview);
+      if (weatherPage_ == WeatherPage::JmaChart && !jmaChartLoaded_)
+        requestJmaWork(FavoriteWork::JmaChart);
+      redraw();
+      return;
+    }
+    if (weatherMode_ && weatherPage_ == WeatherPage::JmaOverview) {
+      if (tab5::Rect{1016, 204, 190, 46}.has(x, y)) {
+        jmaOverviewLoaded_ = false;
+        requestJmaWork(FavoriteWork::JmaOverview);
+      } else if (tab5::Rect{72, 540, 190, 48}.has(x, y) && jmaOverviewPage_ > 0) {
+        --jmaOverviewPage_;
+      } else if (tab5::Rect{1016, 540, 190, 48}.has(x, y)) {
+        ++jmaOverviewPage_;
+      } else return;
+      redraw();
+      return;
+    }
+    if (weatherMode_ && weatherPage_ == WeatherPage::JmaChart &&
+        tab5::Rect{1016, 180, 190, 44}.has(x, y)) {
+      requestJmaWork(FavoriteWork::JmaChart);
       redraw();
       return;
     }
@@ -2692,6 +3020,8 @@ class App {
     appliedBrightness_ = brightness_;
     configMutex_ = xSemaphoreCreateMutex();
     networkQueue_ = xQueueCreate(1, sizeof(NetworkMessage*));
+    jmaChartBuffers_[0] = static_cast<uint8_t*>(heap_caps_malloc(262144, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    jmaChartBuffers_[1] = static_cast<uint8_t*>(heap_caps_malloc(262144, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (networkQueue_ && configMutex_)
       xTaskCreatePinnedToCore(networkTaskEntry, "miruba-net", 32768, this, 1, &networkTask_,
                               tskNO_AFFINITY);
@@ -2836,6 +3166,34 @@ class App {
               weatherFailed_ = false;
             } else if (message->weatherFailed) {
               weatherFailed_ = true;
+            }
+            favoriteWork_ = FavoriteWork::None;
+            repaint = repaint || weatherMode_;
+          }
+          if (favoriteResponseCurrent && favoriteResult == FavoriteWork::JmaOverview) {
+            if (message->hasJmaOverview) {
+              jmaOverview_ = message->jmaOverview;
+              jmaOverviewLoaded_ = true;
+              jmaOverviewFailed_ = false;
+              jmaOverviewPage_ = 0;
+            } else if (message->jmaOverviewFailed) {
+              jmaOverviewFailed_ = true;
+              jmaOverviewLoaded_ = true;
+            }
+            favoriteWork_ = FavoriteWork::None;
+            repaint = repaint || weatherMode_;
+          }
+          if (favoriteResponseCurrent && favoriteResult == FavoriteWork::JmaChart) {
+            if (message->jmaChartReady) {
+              jmaChartPublishedSlot_.store(1 - jmaChartPublishedSlot_.load(std::memory_order_relaxed),
+                                           std::memory_order_release);
+              jmaChartLength_ = message->jmaChartLength;
+              strlcpy(jmaChartObservedAt_, message->jmaChartObservedAt, sizeof(jmaChartObservedAt_));
+              jmaChartLoaded_ = true;
+              jmaChartFailed_ = false;
+            } else if (message->jmaChartFailed) {
+              jmaChartFailed_ = true;
+              jmaChartLoaded_ = true;
             }
             favoriteWork_ = FavoriteWork::None;
             repaint = repaint || weatherMode_;

@@ -2,7 +2,8 @@ import { favoriteQuote, loadBoard, replayNames } from "./board.ts";
 import { addFavorite, favoriteDetails, favoriteItems, favoriteJobSymbol, getFavorite, readFavoriteCache, readFavoriteCaches, removeFavorite, searchFavorites } from "./favorites.ts";
 import type { D1Database } from "./database.ts";
 import type { Env } from "./env.ts";
-import { getWeather } from "./weather.ts";
+import { getDetailedWeather, getWeather, getWeatherJmaOverview } from "./weather.ts";
+import { getJmaChart, replayJmaChart } from "./jma-weather.ts";
 
 const encoder = new TextEncoder();
 const limit = 32768;
@@ -93,12 +94,15 @@ export async function serve(request: Request, env: Env, ctx: ExecutionContext) {
   const listRoute = path === "/v1/favorites";
   const summaryRoute = path === "/v1/favorites/summary";
   const weatherRoute = path === "/v1/weather";
+  const weatherDetailedRoute = path === "/v1/weather/detailed";
+  const weatherJmaRoute = path === "/v1/weather/jma";
+  const weatherChartRoute = path === "/v1/weather/jma/chart";
   const favoriteMatch = /^\/v1\/favorites\/([^/]+)$/.exec(path);
   if (path !== "/healthz" && path !== "/readyz" && path !== "/v1/board" &&
-      !searchRoute && !listRoute && !summaryRoute && !weatherRoute && !favoriteMatch) {
+      !searchRoute && !listRoute && !summaryRoute && !weatherRoute && !weatherDetailedRoute && !weatherJmaRoute && !weatherChartRoute && !favoriteMatch) {
     return failure(404, "not_found");
   }
-  const allowedMethod = path === "/v1/board" || searchRoute || listRoute || summaryRoute || weatherRoute ? "GET" : null;
+  const allowedMethod = path === "/v1/board" || searchRoute || listRoute || summaryRoute || weatherRoute || weatherDetailedRoute || weatherJmaRoute || weatherChartRoute ? "GET" : null;
   if (allowedMethod && request.method !== allowedMethod && !(favoriteMatch && !summaryRoute && ["PUT", "DELETE"].includes(request.method))) {
     return failure(405, "method_not_allowed", { Allow: allowedMethod });
   }
@@ -174,6 +178,22 @@ export async function serve(request: Request, env: Env, ctx: ExecutionContext) {
       }) });
     }
     if (weatherRoute) return json(await getWeather(request.url, env, deviceId));
+    if (weatherDetailedRoute) return json(await getDetailedWeather(request.url, env, deviceId));
+    if (weatherJmaRoute) {
+      const result = await getWeatherJmaOverview(request.url, env, deviceId);
+      return json(result ?? { version: 1, overview: null });
+    }
+    if (weatherChartRoute) {
+      if (env.MARKET_MODE === "live" && (!env.WEATHER_DEVICE_ID || deviceId !== env.WEATHER_DEVICE_ID)) {
+        return failure(503, "weather_unavailable");
+      }
+      const chart = env.MARKET_MODE === "live" ? await getJmaChart(request.url) : replayJmaChart();
+      if (!chart) return failure(503, "weather_unavailable");
+      return new Response(chart.bytes, { headers: {
+        "Content-Type": "image/png", "Content-Length": String(chart.bytes.byteLength),
+        "Cache-Control": "private, no-store, no-transform", "X-JMA-Observed-At": chart.observedAt,
+      } });
+    }
     if (favoriteMatch) {
       let ticker: string;
       try { ticker = decodeURIComponent(favoriteMatch[1]).toUpperCase(); }

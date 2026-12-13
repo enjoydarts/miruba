@@ -23,6 +23,17 @@ The summary returns `{items:[{ticker,name,price_e4,change_bp,kind,quality,day,as
 
 The status is `ok` when both weather sources are available, `partial` when one is available, or `unavailable` when neither is available. Missing sections are null or empty arrays. A live installation supplies a location to one configured device. Responses include the time of the location observation and may include a Japanese prefecture and municipality resolved by HeartRails Geo API. Replay supplies synthetic data.
 
+`GET /v1/weather/detailed` adds a `metrics` object to the weather response. Its current fields include apparent temperature in Celsius, mean sea-level pressure in hPa, wind direction in degrees, wind and gust speeds in tenths of a meter per second, and precipitation in tenths of a millimeter over the provider's current time interval. Its hourly fields include humidity and wind speed. Its daily fields include maximum wind speed. Match detail rows by their local time or date. An unavailable metric has a null value. [Open-Meteo variable definitions](https://open-meteo.com/en/docs)
+
+The JMA routes use the same device authentication and live weather access setting. Send an empty GET without query parameters.
+
+| Route | Successful response |
+| --- | --- |
+| `GET /v1/weather/jma` | `{version:1,overview:{area,issued_at,text}}`. The overview can be null if no report is available for the location. |
+| `GET /v1/weather/jma/chart` | The latest observed surface chart as `image/png`, at most 256 KiB, with explicit `Content-Length` and an `X-JMA-Observed-At` UTC timestamp. Returns 503 when the chart is unavailable. |
+
+The overview text preserves line breaks. Both timestamps use ISO 8601 UTC. Replay provides a synthetic overview and chart.
+
 ## Built-in market board
 
 Devices retrieve `GET /v1/board` with `Authorization: Bearer <token>`. The token encodes 32 random bytes using unpadded Base64URL. An optional `X-Tab5-Firmware` header contains 1–40 ASCII letters, digits, or characters from `._+-`. The endpoint accepts a GET with an empty body and no query string. A successful response is compact UTF-8 JSON with an explicit `Content-Length`, a 32,768-byte limit, and `Cache-Control: private, no-store, no-transform`. Send `Accept-Encoding: identity`. The [OpenAPI schema](../contracts/openapi.json) specifies wire types.

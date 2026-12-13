@@ -89,6 +89,8 @@ The default Open-Meteo API is for non-commercial use. Display attribution to Ope
 
 Japanese locality names use HeartRails Geo API. The source is the Location Reference Information Download Service of Japan's Ministry of Land, Infrastructure, Transport and Tourism, as adapted by HeartRails. [HeartRails Geo API](https://geoapi.heartrails.com/api.html) · [MLIT Location Reference Information](https://nlftp.mlit.go.jp/isj/)
 
+The overview uses JMA's forecast report for the resolved forecast office. The chart uses JMA's latest monochrome observed surface analysis for Japan and nearby waters. The device scales the original chart to fit the display. [JMA forecast reports](https://www.jma.go.jp/bosai/forecast/) · [JMA weather charts](https://www.jma.go.jp/bosai/weather_map/) · [JMA data terms](https://www.jma.go.jp/jma/kishou/info/coment.html)
+
 ## Secrets, migration, and database care
 
 Use Workers Secrets for `EODHD_API_TOKEN` and `JQUANTS_API_KEY`; do not store keys in source, ordinary variables, command-line arguments, fixtures, or diagnostics. Remote secrets and database commands must target a named live resource explicitly. Never run a local admin command against live mode by accident.

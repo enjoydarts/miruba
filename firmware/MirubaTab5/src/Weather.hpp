@@ -9,6 +9,18 @@ struct WeatherCurrent {
   int16_t weatherCode = 0;
   uint8_t humidityPct = 0;
   bool valid = false;
+  int16_t windMpsX10 = 0;
+  int16_t windDirectionDeg = 0;
+  int16_t gustMpsX10 = 0;
+  int16_t feelsLikeC = 0;
+  int16_t pressureHpa = 0;
+  int16_t precipitationMmX10 = 0;
+  bool hasWind = false;
+  bool hasWindDirection = false;
+  bool hasGust = false;
+  bool hasFeelsLike = false;
+  bool hasPressure = false;
+  bool hasPrecipitation = false;
 };
 
 struct WeatherHour {
@@ -16,6 +28,11 @@ struct WeatherHour {
   int16_t temperatureC = 0;
   uint8_t precipitationPct = 0;
   int16_t weatherCode = 0;
+  uint8_t humidityPct = 0;
+  int16_t windMpsX10 = 0;
+  bool hasMetrics = false;
+  bool hasHumidity = false;
+  bool hasWind = false;
 };
 
 struct WeatherDay {
@@ -24,6 +41,8 @@ struct WeatherDay {
   int16_t maxC = 0;
   int16_t weatherCode = 0;
   uint8_t precipitationPct = 0;
+  int16_t maxWindMpsX10 = 0;
+  bool hasMaxWind = false;
 };
 
 struct WeatherJma {
@@ -42,6 +61,7 @@ struct WeatherData {
   WeatherCurrent current{};
   WeatherHour hourly[8]{};
   WeatherDay daily[5]{};
+  bool hasDetailedMetrics = false;
   WeatherJma jma{};
   uint8_t hourlyCount = 0;
   uint8_t dailyCount = 0;
@@ -53,7 +73,8 @@ inline bool parseWeather(const char* json, size_t size, WeatherData& result) {
   Json root;
   Parser parser(json, size);
   if (!parser.parse(root) ||
-      !exactKeys(root, {"version", "status", "location", "current", "hourly", "daily", "jma"}))
+      !(exactKeys(root, {"version", "status", "location", "current", "hourly", "daily", "jma"}) ||
+        exactKeys(root, {"version", "status", "location", "current", "hourly", "daily", "jma", "metrics"})))
     return false;
 
   int64_t numberValue = 0;
@@ -162,6 +183,81 @@ inline bool parseWeather(const char* json, size_t size, WeatherData& result) {
       (!parsed.hasLocation || !parsed.current.valid || !parsed.dailyCount)) return false;
   if (parsed.status == WeatherData::Status::Unavailable &&
       (parsed.current.valid || parsed.hourlyCount || parsed.dailyCount)) return false;
+  const Json* metrics = root.get("metrics");
+  if (metrics) {
+    if (!exactKeys(*metrics, {"current", "hourly", "daily"})) return false;
+    const Json* metricCurrent = metrics->get("current");
+    if (!metricCurrent) return false;
+    if (metricCurrent->type == Json::Object) {
+      if (!exactKeys(*metricCurrent, {"wind_mps_x10", "wind_direction_deg", "gust_mps_x10",
+                                     "feels_like_c", "pressure_hpa", "precipitation_mm_x10"})) return false;
+      const auto metricNumber = [](const Json* value, int64_t minimum, int64_t maximum,
+                                   int16_t& output, bool& available) {
+        if (!value) return false;
+        if (value->type == Json::Null) { available = false; return true; }
+        int64_t parsedValue = 0;
+        if (!number(value, parsedValue) || parsedValue < minimum || parsedValue > maximum) return false;
+        output = static_cast<int16_t>(parsedValue);
+        available = true;
+        return true;
+      };
+      if (!metricNumber(metricCurrent->get("wind_mps_x10"), 0, 2000, parsed.current.windMpsX10, parsed.current.hasWind) ||
+          !metricNumber(metricCurrent->get("wind_direction_deg"), 0, 360, parsed.current.windDirectionDeg, parsed.current.hasWindDirection) ||
+          !metricNumber(metricCurrent->get("gust_mps_x10"), 0, 3000, parsed.current.gustMpsX10, parsed.current.hasGust) ||
+          !metricNumber(metricCurrent->get("feels_like_c"), -100, 100, parsed.current.feelsLikeC, parsed.current.hasFeelsLike) ||
+          !metricNumber(metricCurrent->get("pressure_hpa"), 0, 2000, parsed.current.pressureHpa, parsed.current.hasPressure) ||
+          !metricNumber(metricCurrent->get("precipitation_mm_x10"), 0, 10000, parsed.current.precipitationMmX10, parsed.current.hasPrecipitation)) return false;
+    } else if (metricCurrent->type != Json::Null) return false;
+    const Json* metricHourly = metrics->get("hourly");
+    const Json* metricDaily = metrics->get("daily");
+    if (!metricHourly || metricHourly->type != Json::Array || metricHourly->array.size() > 8 ||
+        !metricDaily || metricDaily->type != Json::Array || metricDaily->array.size() > 5) return false;
+    for (const Json& item : metricHourly->array) {
+      const char* timeText;
+      int64_t humidity = 0, wind = 0;
+      if (!exactKeys(item, {"time", "humidity_pct", "wind_mps_x10"}) ||
+          !text(item.get("time"), timeText) || std::strlen(timeText) != 16) return false;
+      const Json* humidityValue = item.get("humidity_pct");
+      const Json* windValue = item.get("wind_mps_x10");
+      if (!humidityValue || !windValue ||
+          (humidityValue->type != Json::Null && (!number(humidityValue, humidity) || humidity < 0 || humidity > 100)) ||
+          (windValue->type != Json::Null && (!number(windValue, wind) || wind < 0 || wind > 2000))) return false;
+      bool matched = false;
+      for (uint8_t i = 0; i < parsed.hourlyCount; ++i) {
+        auto& hour = parsed.hourly[i];
+        if (std::strcmp(hour.time, timeText) == 0) {
+          hour.humidityPct = static_cast<uint8_t>(humidity);
+          hour.windMpsX10 = static_cast<int16_t>(wind);
+          hour.hasHumidity = humidityValue->type != Json::Null;
+          hour.hasWind = windValue->type != Json::Null;
+          hour.hasMetrics = matched = hour.hasHumidity || hour.hasWind;
+          break;
+        }
+      }
+      if (!matched) return false;
+    }
+    for (const Json& item : metricDaily->array) {
+      const char* dateText;
+      int64_t wind = 0;
+      if (!exactKeys(item, {"date", "max_wind_mps_x10"}) ||
+          !text(item.get("date"), dateText) || std::strlen(dateText) != 10) return false;
+      const Json* windValue = item.get("max_wind_mps_x10");
+      if (!windValue || (windValue->type != Json::Null &&
+                         (!number(windValue, wind) || wind < 0 || wind > 2000))) return false;
+      bool matched = false;
+      for (uint8_t i = 0; i < parsed.dailyCount; ++i) {
+        auto& day = parsed.daily[i];
+        if (std::strcmp(day.date, dateText) == 0) {
+          day.maxWindMpsX10 = static_cast<int16_t>(wind);
+          day.hasMaxWind = windValue->type != Json::Null;
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) return false;
+    }
+    parsed.hasDetailedMetrics = true;
+  }
   result = parsed;
   return true;
 }

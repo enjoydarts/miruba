@@ -25,6 +25,8 @@ struct FetchResult {
 
 namespace transport {
 
+enum class ContentMode : uint8_t { Json, Png };
+
 struct Transfer {
   uint8_t* buffer;
   size_t capacity;
@@ -34,6 +36,9 @@ struct Transfer {
   bool lengthPresent = false;
   bool retryPresent = false;
   bool json = false;
+  bool png = false;
+  ContentMode contentMode = ContentMode::Json;
+  char observedAt[21]{};
   bool connected = false;
   bool invalid = false;
 };
@@ -64,6 +69,14 @@ inline void header(Transfer& transfer, const char* name, const char* value) {
     constexpr size_t jsonLength = sizeof("application/json") - 1;
     transfer.json = strncasecmp(value, "application/json", jsonLength) == 0 &&
                     (value[jsonLength] == '\0' || value[jsonLength] == ';');
+    constexpr size_t pngLength = sizeof("image/png") - 1;
+    transfer.png = strncasecmp(value, "image/png", pngLength) == 0 &&
+                   (value[pngLength] == '\0' || value[pngLength] == ';');
+  } else if (transfer.contentMode == ContentMode::Png && strcasecmp(name, "X-JMA-Observed-At") == 0) {
+    if (std::strlen(value) == 20 && value[4] == '-' && value[7] == '-' && value[10] == 'T' &&
+        value[13] == ':' && value[16] == ':' && value[19] == 'Z')
+      std::strncpy(transfer.observedAt, value, sizeof(transfer.observedAt) - 1);
+    else transfer.invalid = true;
   } else if (strcasecmp(name, "Retry-After") == 0) {
     size_t seconds;
     transfer.retryAfter = !transfer.retryPresent && decimal(value, 86400, seconds)
@@ -101,8 +114,10 @@ inline esp_err_t receive(esp_http_client_event_t* event) {
 } // namespace transport
 
 inline FetchResult fetchApi(const DeviceConfig& config, const char* path, esp_http_client_method_t method,
-                            uint8_t* buffer, size_t capacity, int timeoutMs = 5000) {
-  if (!buffer || capacity == 0 || capacity > 32768 ||
+                            uint8_t* buffer, size_t capacity, int timeoutMs = 5000,
+                            transport::ContentMode contentMode = transport::ContentMode::Json,
+                            char* observedAt = nullptr) {
+  if (!buffer || capacity == 0 || capacity > (contentMode == transport::ContentMode::Png ? 262144u : 32768u) ||
       std::strncmp(config.origin, "https://", 8) != 0 || !path || path[0] != '/' ||
       std::strlen(path) > 256) {
     return {FetchError::Protocol, 0, 0, 0};
@@ -111,6 +126,7 @@ inline FetchResult fetchApi(const DeviceConfig& config, const char* path, esp_ht
   char url[sizeof(config.origin) + 258];
   snprintf(url, sizeof url, "%s%s", config.origin, path);
   transport::Transfer transfer{buffer, capacity};
+  transfer.contentMode = contentMode;
   esp_http_client_config_t options{};
   options.url = url;
   options.method = method;
@@ -134,6 +150,8 @@ inline FetchResult fetchApi(const DeviceConfig& config, const char* path, esp_ht
   snprintf(authorization, sizeof authorization, "Bearer %s", config.token);
   const bool headersSet = esp_http_client_set_header(client, "Authorization", authorization) == ESP_OK &&
                           esp_http_client_set_header(client, "Accept-Encoding", "identity") == ESP_OK &&
+                          esp_http_client_set_header(client, "Accept",
+                              contentMode == transport::ContentMode::Png ? "image/png" : "application/json") == ESP_OK &&
                           esp_http_client_set_header(client, "X-Tab5-Firmware", "0.1.0") == ESP_OK;
   volatile char* sensitive = authorization;
   for (size_t i = 0; i < sizeof authorization; ++i) sensitive[i] = '\0';
@@ -161,16 +179,19 @@ inline FetchResult fetchApi(const DeviceConfig& config, const char* path, esp_ht
     result.retryAfter = transfer.retryAfter;
     if (result.status >= 300 && result.status < 400) {
       result.error = FetchError::TLS;
-    } else if (result.status == 200 && transfer.invalid) {
+    } else if (result.status == 200 && (transfer.invalid ||
+               (contentMode == transport::ContentMode::Json ? !transfer.json : !transfer.png))) {
       result.error = FetchError::Protocol;
     } else if (result.status >= 400 && result.status < 600) {
       result.error = FetchError::None;
     } else if (result.error != FetchError::Timeout && code == ESP_OK) {
-      if (result.status == 200 && transfer.json && transfer.lengthPresent &&
+      if (result.status == 200 && (contentMode == transport::ContentMode::Json ? transfer.json : transfer.png) &&
+          (contentMode != transport::ContentMode::Png || transfer.observedAt[0]) && transfer.lengthPresent &&
           transfer.declared != 0 && transfer.length == transfer.declared &&
           esp_http_client_is_complete_data_received(client)) {
         result.error = FetchError::None;
         result.length = transfer.length;
+        if (observedAt) std::strncpy(observedAt, transfer.observedAt, 21);
       } else {
         result.error = FetchError::Protocol;
       }

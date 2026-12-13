@@ -32,7 +32,7 @@ function json(value: unknown) {
 describe("weather API", () => {
   it("authenticates, scopes location to the configured device, and serves bounded cached forecasts", async () => {
     const now = Date.parse("2026-12-13T03:00:00Z");
-    vi.spyOn(Date, "now").mockReturnValue(now);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
     const owner = await device();
     const other = await device();
     const upstream = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, options) => {
@@ -61,18 +61,39 @@ describe("weather API", () => {
         expect(url.searchParams.get("latitude")).toBe("35.69");
         expect(url.searchParams.get("longitude")).toBe("139.69");
         expect(url.searchParams.get("timezone")).toBe("auto");
+        expect(url.searchParams.get("wind_speed_unit")).toBe("ms");
+        expect(url.searchParams.get("current")).toContain("wind_gusts_10m");
         return json({
-          current: { temperature_2m: 20.6, relative_humidity_2m: 55.4, weather_code: 2 },
+          current: { temperature_2m: 20.6, relative_humidity_2m: 55.4, weather_code: 2,
+            wind_speed_10m: 2.4, wind_direction_10m: 92, wind_gusts_10m: 3.8,
+            apparent_temperature: 22.1, pressure_msl: 1013.4, precipitation: 0.2 },
           hourly: {
             time: Array.from({ length: 8 }, (_, i) => `2026-12-13T${String(12 + i).padStart(2, "0")}:00`),
             temperature_2m: Array(8).fill(21), precipitation_probability: Array(8).fill(30), weather_code: Array(8).fill(2),
+            relative_humidity_2m: Array(8).fill(56), wind_speed_10m: Array(8).fill(2.6),
           },
           daily: {
             time: ["2026-12-13", "2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17"],
             temperature_2m_min: Array(5).fill(14), temperature_2m_max: Array(5).fill(24),
             weather_code: Array(5).fill(2), precipitation_probability_max: Array(5).fill(40),
+            wind_speed_10m_max: Array(5).fill(4.2),
           },
         });
+      }
+      if (url.hostname === "www.jma.go.jp" && url.pathname === "/bosai/forecast/data/overview_forecast/130000.json") {
+        return json({ reportDatetime: "2026-12-13T11:00:00+09:00", targetArea: "東京都",
+          headlineText: "", text: "東京地方は晴れています。\n\n夜は曇りとなるでしょう。" });
+      }
+      if (url.hostname === "www.jma.go.jp" && url.pathname === "/bosai/weather_map/data/list.json") {
+        return json({ near_monochrome: { now: [
+          "20261213050000_0_Z__C_010000_20261212180000_MET_CHT_JCIspas_JCP1x1_JRjmahp_image.png",
+          "20261213030000_0_Z__C_010000_20261213000000_MET_CHT_JCIspas_JCP1x1_JRjmahp_image.png",
+        ] } });
+      }
+      if (url.hostname === "www.jma.go.jp" && url.pathname.includes("/weather_map/data/png/")) {
+        expect(url.pathname).toContain("010000_20261213000000_");
+        const bytes = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aGSsAAAAASUVORK5CYII="), (c) => c.charCodeAt(0));
+        return new Response(bytes, { headers: { "Content-Type": "image/png" } });
       }
       if (url.hostname === "www.jma.go.jp" && url.pathname.endsWith("/130000.json")) return json([{
         reportDatetime: "2026-12-13T11:00:00+09:00",
@@ -98,7 +119,7 @@ describe("weather API", () => {
     expect(response.headers.get("Cache-Control")).toBe("private, no-store, no-transform");
     const weather = await response.json() as {
       hourly: { time: string }[];
-      daily: unknown[];
+      daily: { date: string }[];
       [key: string]: any;
     };
     expect(weather).toMatchObject({
@@ -110,15 +131,40 @@ describe("weather API", () => {
     expect(weather.hourly).toHaveLength(8);
     expect(weather.hourly[0].time).toBe("2026-12-13T12:00");
     expect(weather.daily).toHaveLength(5);
+    expect(weather).not.toHaveProperty("metrics");
     expect(JSON.stringify(weather)).not.toContain("35.6895");
     expect(JSON.stringify(weather)).not.toContain("139.6917");
     expect(JSON.stringify(weather)).not.toContain("Bearer");
 
-    await new Promise((resolve) => setTimeout(resolve, 1100));
+    clock.mockReturnValue(now + 1100);
     const cached = await get("/v1/weather", owner.token, env);
     expect(cached.status).toBe(200);
     expect(await cached.json()).toEqual(weather);
     expect(upstream).toHaveBeenCalledTimes(5);
+
+    const detailed = await get("/v1/weather/detailed", owner.token, env);
+    expect(detailed.status).toBe(200);
+    expect(await detailed.json()).toMatchObject({
+      ...weather,
+      metrics: {
+        current: { wind_mps_x10: 24, wind_direction_deg: 92, gust_mps_x10: 38,
+          feels_like_c: 22, pressure_hpa: 1013, precipitation_mm_x10: 2 },
+        hourly: weather.hourly.map(({ time }) => ({ time, humidity_pct: 56, wind_mps_x10: 26 })),
+        daily: weather.daily.map(({ date }) => ({ date, max_wind_mps_x10: 42 })),
+      },
+    });
+    expect(upstream).toHaveBeenCalledTimes(5);
+
+    const overview = await get("/v1/weather/jma", owner.token, env);
+    expect(await overview.json()).toEqual({ version: 1, overview: {
+      area: "東京都", issued_at: "2026-12-13T02:00:00Z", text: "東京地方は晴れています。\n\n夜は曇りとなるでしょう。",
+    } });
+    clock.mockReturnValue(now + 2200);
+    const chart = await get("/v1/weather/jma/chart", owner.token, env);
+    expect(chart.status).toBe(200);
+    expect(chart.headers.get("X-JMA-Observed-At")).toBe("2026-12-13T00:00:00Z");
+    expect(chart.headers.get("Content-Type")).toBe("image/png");
+    expect(upstream).toHaveBeenCalledTimes(8);
   });
 
   it("returns the replay fixture without requesting Vistink or weather providers", async () => {
@@ -127,6 +173,26 @@ describe("weather API", () => {
     const response = await get("/v1/weather", token, { MARKET_MODE: "replay" });
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ version: 1, status: "ok", hourly: expect.any(Array), daily: expect.any(Array) });
+    expect(upstream).not.toHaveBeenCalled();
+    const detailed = await get("/v1/weather/detailed", (await device()).token, { MARKET_MODE: "replay" });
+    expect(await detailed.json()).toMatchObject({ metrics: {
+      current: { wind_mps_x10: expect.any(Number), wind_direction_deg: expect.any(Number) },
+      hourly: expect.any(Array), daily: expect.any(Array),
+    } });
+    expect(upstream).not.toHaveBeenCalled();
+    const overview = await get("/v1/weather/jma", token, { MARKET_MODE: "replay" });
+    expect(overview.status).toBe(200);
+    expect(await overview.json()).toMatchObject({ version: 1, overview: {
+      area: "東京都", issued_at: expect.stringMatching(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/),
+      text: expect.stringContaining("リプレイ用サンプル"),
+    } });
+    const chart = await get("/v1/weather/jma/chart", token, { MARKET_MODE: "replay" });
+    expect(chart.status).toBe(200);
+    expect(chart.headers.get("Content-Type")).toBe("image/png");
+    expect(chart.headers.get("Content-Length")).toMatch(/^\d+$/);
+    expect(chart.headers.get("Cache-Control")).toBe("private, no-store, no-transform");
+    expect(chart.headers.get("X-JMA-Observed-At")).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+    expect(new Uint8Array(await chart.arrayBuffer()).length).toBe(Number(chart.headers.get("Content-Length")));
     expect(upstream).not.toHaveBeenCalled();
   });
 });

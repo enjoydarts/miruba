@@ -71,7 +71,11 @@ On the market board, **Comparison** (比較) cycles through index pages and then
 
 ## Weather
 
-Use the **Weather** (天気) control to switch from the market board. Choose **Now** (現在) for the temperature, humidity, and Japan Meteorological Agency regional forecast, **Hourly** (時間別) for the next eight hours, or **Weekly** (週間) for the five-day outlook. Weather icons accompany the Open-Meteo conditions in each view. The Japanese locality name comes from HeartRails Geo API. Select **Market** (相場) to return to the market board.
+Use the **Weather** (天気) control to switch from the market board. Choose **Now** (現在) for the temperature, humidity, and Japan Meteorological Agency regional forecast, **Hourly** (時間別) for the next eight hours, or **Weekly** (週間) for the five-day outlook. Weather icons accompany the Open-Meteo conditions in these views. The Japanese locality name comes from HeartRails Geo API. Select **Market** (相場) to return to the market board.
+
+The current view also shows feels-like temperature, sea-level pressure, wind direction and speed, gusts, precipitation amount, and the current hour's precipitation probability where available. The hourly view includes precipitation probability, humidity, and wind speed. The weekly view includes daily precipitation probability and maximum wind speed.
+
+Open **Overview** (概況) to read the JMA forecast report for the current forecast office and see when it was issued. Open **Weather chart** (天気図) to view the latest observed surface chart for Japan and nearby waters, with its observation time in JST. These tabs fetch their content when opened. [JMA regional forecasts](https://www.jma.go.jp/bosai/forecast/) · [JMA weather charts](https://www.jma.go.jp/bosai/weather_map/)
 
 The page refreshes every 15 minutes while it is open. Use **Refresh weather** (天気を更新) to request the latest snapshot from the Worker. The Worker uses a recent location shared by the deployment operator. See [live weather configuration](operations.md#live-weather-configuration) for setup.
 

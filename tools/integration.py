@@ -145,6 +145,38 @@ def weather_replay(port, token, decoder):
     data["hourly"][0]["time"] = "2026-12-13T25:00"
     invalid = json.dumps(data).encode()
     assert subprocess.run([decoder], input=invalid, capture_output=True).returncode == 1
+    overview_body = expect(port, path + "/jma", 200, token)
+    overview = json.loads(overview_body)
+    Draft202012Validator(
+        {"components": CONTRACT["components"], "$ref": "#/components/schemas/JmaWeatherOverview"},
+        format_checker=FormatChecker(),
+    ).validate(overview)
+    assert overview["overview"]["text"]
+    subprocess.run([decoder, "--jma"], input=overview_body, check=True)
+    overview["overview"]["text"] = "予" * 2730
+    long_overview = json.dumps(overview, ensure_ascii=False).encode()
+    subprocess.run([decoder, "--jma"], input=long_overview, check=True)
+    chart_path = path + "/jma/chart"
+    expect(port, chart_path, 401)
+    chart_status, chart_headers, chart = request(port, chart_path, token)
+    assert chart_status == 200 and chart_headers["Content-Type"] == "image/png"
+    assert 32 < len(chart) <= 262144 and int(chart_headers["Content-Length"]) == len(chart)
+    assert chart_headers["Cache-Control"] == "private, no-store, no-transform"
+    observed = chart_headers["X-JMA-Observed-At"]
+    assert observed.endswith("Z") and FormatChecker().conforms(observed, "date-time")
+    assert chart.startswith(b"\x89PNG\r\n\x1a\n") and chart[12:16] == b"IHDR"
+    time.sleep(1.05)
+    detailed_body = expect(port, path + "/detailed", 200, token)
+    detailed = json.loads(detailed_body)
+    Draft202012Validator(
+        {"components": CONTRACT["components"], "$ref": "#/components/schemas/DetailedWeather"},
+        format_checker=FormatChecker(),
+    ).validate(detailed)
+    metrics = detailed["metrics"]
+    assert metrics["current"]["wind_mps_x10"] is not None
+    assert [hour["time"] for hour in metrics["hourly"]] == [hour["time"] for hour in detailed["hourly"]]
+    assert [day["date"] for day in metrics["daily"]] == [day["date"] for day in detailed["daily"]]
+    subprocess.run([decoder], input=detailed_body, check=True)
     print("Worker synthetic weather, access control and HTTP framing: OK")
 
 
