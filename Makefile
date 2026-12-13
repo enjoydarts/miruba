@@ -14,7 +14,7 @@ test:
 	cd server && $(NPM) run typecheck && $(NPM) test
 	$(MAKE) check-kit
 
-integration:
+integration: prepare-fw
 	$(PYTHON) tools/integration.py
 
 legacy-compare:
