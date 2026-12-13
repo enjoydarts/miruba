@@ -539,7 +539,7 @@ class App {
       drawFitted("更新停止", 248, 0, 110);
     }
     if (weatherMode_) {
-      d.fillRect(389, 0, 479, 80, bg);
+      d.fillRect(389, 0, 867, 80, bg);
       d.setTextDatum(lgfx::textdatum_t::middle_left);
       d.setFont(&fonts::lgfxJapanGothic_24);
       d.setTextColor(white, bg);
@@ -547,15 +547,7 @@ class App {
       d.setFont(&fonts::lgfxJapanGothic_24);
       d.setTextColor(muted, bg);
       const char* label = weather_.location[0] ? weather_.location : "現在地";
-      drawClipped(label, 558, 39, 300);
-      d.fillRect(888, 0, 368, 80, bg);
-      d.setTextDatum(lgfx::textdatum_t::top_left);
-      d.setFont(&fonts::lgfxJapanGothic_20);
-      d.setTextColor(muted, bg);
-      d.drawString("予報", 908, 10);
-      d.setFont(&fonts::lgfxJapanGothic_24);
-      d.setTextColor(white, bg);
-      drawFitted(weather_.jma.valid ? "気象庁" : "Open-Meteo", 908, 40, 320);
+      drawClipped(label, 558, 39, 666);
       drawBatteryIndicator(false, true);
       return;
     }
@@ -1073,6 +1065,18 @@ class App {
     drawBoardButton({54, 176, 270, 52}, "拡大", BoardIcon::None, control, white);
     drawBoardButton({956, 176, 250, 52}, favoriteWork_ == FavoriteWork::JmaChart ? "取得中" : "更新",
                     BoardIcon::Refresh, control, white);
+    char observedTime[32]{}, observationLabel[48]{};
+    if (jmaChartObservedAt_[0]) {
+      int64_t epoch = 0;
+      using namespace tab5::detail;
+      if (timestamp(jmaChartObservedAt_, epoch)) epochDateTimeText(epoch, observedTime, sizeof(observedTime));
+      snprintf(observationLabel, sizeof(observationLabel), "観測 %s JST",
+               observedTime[0] ? observedTime : "--/-- --:--");
+    } else strlcpy(observationLabel, "観測時刻 --", sizeof(observationLabel));
+    d.setTextDatum(lgfx::textdatum_t::top_left);
+    d.setFont(&fonts::lgfxJapanGothic_20);
+    d.setTextColor(muted, panel);
+    drawFitted(observationLabel, 56, 248, 248);
     if (!jmaChartDrawOk_) {
       d.setTextDatum(lgfx::textdatum_t::middle_center);
       d.setFont(&fonts::lgfxJapanGothic_24);
@@ -1105,9 +1109,6 @@ class App {
     d.setTextColor(jmaChartFailed_ ? amber : muted, bg);
     if (!jmaChartLoaded_ || !jmaChartDrawOk_)
       drawWeatherWrapped(jmaChartFailed_ ? "天気図を表示できません" : "天気図を取得しています", 30, 174, 238, 38, 3);
-    d.setFont(&fonts::lgfxJapanGothic_20);
-    d.setTextColor(muted, bg);
-    drawWeatherWrapped("出典 気象庁", 30, 600, 238, 30, 2);
     drawBatteryIndicator(true, true);
   }
 
@@ -1125,23 +1126,10 @@ class App {
     d.setTextDatum(lgfx::textdatum_t::top_left);
     if (weatherPage_ == WeatherPage::JmaOverview) {
       drawJmaOverviewPage();
-      d.setTextDatum(lgfx::textdatum_t::top_left);
-      d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(muted, bg);
-      drawFitted("出典 気象庁　https://www.jma.go.jp/bosai/forecast/", 40, 608, 1150);
       return;
     }
     if (weatherPage_ == WeatherPage::JmaChart) {
       drawJmaChartPage();
-      char clock[32]{}, attribution[128]{};
-      if (jmaChartObservedAt_[0]) {
-        int64_t epoch = 0;
-        using namespace tab5::detail;
-        if (timestamp(jmaChartObservedAt_, epoch)) epochDateTimeText(epoch, clock, sizeof(clock));
-        snprintf(attribution, sizeof(attribution), "観測 %s JST　出典 気象庁　https://www.jma.go.jp/bosai/weather_map/",
-                 clock[0] ? clock : "--/-- --:--");
-      } else strlcpy(attribution, "出典 気象庁　https://www.jma.go.jp/bosai/weather_map/", sizeof(attribution));
-      d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(muted, bg);
-      drawFitted(attribution, 40, 608, 1150);
       return;
     }
     d.setFont(&fonts::lgfxJapanGothic_20);
@@ -1231,7 +1219,7 @@ class App {
       }
     } else if (weatherPage_ == WeatherPage::Hourly) {
       d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(white, bg);
-      d.drawString("時間別予報  Open-Meteo", 40, 194);
+      d.drawString("時間別予報", 40, 194);
       for (uint8_t i = 0; i < weather_.hourlyCount && i < 8; ++i) {
         const int x = 40 + (i % 4) * 300, y = 236 + (i / 4) * 174;
         const auto& hour = weather_.hourly[i];
@@ -1264,7 +1252,7 @@ class App {
       if (!weather_.hourlyCount) { d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(muted, bg); d.drawString("時間予報はありません", 40, 280); }
     } else {
       d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(white, bg);
-      d.drawString("週間予報  Open-Meteo", 40, 194);
+      d.drawString("週間予報", 40, 194);
       for (uint8_t i = 0; i < weather_.dailyCount && i < 5; ++i) {
         const int x = 40 + i * 240;
         const auto& day = weather_.daily[i];
@@ -1292,9 +1280,6 @@ class App {
       }
       if (!weather_.dailyCount) { d.setTextDatum(lgfx::textdatum_t::top_left); d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(muted, bg); d.drawString("週間予報はありません", 40, 280); }
     }
-    d.setTextDatum(lgfx::textdatum_t::top_left);
-    d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(muted, bg);
-    d.drawString("地点名 HeartRails Geo API／出典 国土交通省「位置参照情報ダウンロードサービス」を加工して作成", 40, 608);
   }
 
   void drawFavoritesPage() {
@@ -1492,10 +1477,6 @@ class App {
     d.fillRect(24, 630, 1232, 80, bg);
     drawBoardButton(tab5::automatic, "相場へ", BoardIcon::Back, control, white);
     drawBoardButton(tab5::refresh, "天気を更新", BoardIcon::Refresh, control, white);
-    d.setTextDatum(lgfx::textdatum_t::middle_right);
-    d.setFont(&fonts::lgfxJapanGothic_16);
-    d.setTextColor(muted, bg);
-    d.drawString("Open-Meteo / 気象庁", 1238, 673);
   }
   void drawSetup() {
     auto& d = M5.Display;
@@ -1576,6 +1557,8 @@ class App {
     d.drawString("Miruba Terminal", 32, 30);
     d.setFont(&fonts::lgfxJapanGothic_20);
     d.setTextColor(muted, bg);
+    d.drawString("地点名 HeartRails Geo API", 32, 360);
+    d.drawString("出典：「位置参照情報ダウンロードサービス」（国土交通省）を加工して作成", 32, 392);
     char line[160];
     snprintf(line, sizeof(line), "FW 0.1.0   Uptime %lus", static_cast<unsigned long>(millis() / 1000));
     d.drawString(line, 32, 110);

@@ -85,11 +85,11 @@ Weather replay uses synthetic data. For live weather, set `WEATHER_DEVICE_ID` to
 
 The Worker uses a position observed within the last 24 hours. It rounds latitude and longitude to two decimal places for Open-Meteo and uses three decimal places for HeartRails Geo API in Japan to look up the prefecture and municipality. It resolves the municipality against JMA's forecast area hierarchy. Operators with a fixed Japanese forecast region can set both `JMA_OFFICE_CODE` and `JMA_AREA_CODE` to explicitly select its JMA forecast. Leave these unset for a location that moves between regions. The authenticated weather response carries weather data, an optional locality, and the location observation time. Enable this integration only for a device authorized to display that location.
 
-The default Open-Meteo API is for non-commercial use. Display attribution to Open-Meteo and the Japan Meteorological Agency on the weather view. Miruba selects and formats the JMA regional forecast text for display. [Open-Meteo API terms](https://open-meteo.com/en/terms) · [JMA regional forecasts](https://www.jma.go.jp/bosai/forecast/) · [JMA data terms](https://www.jma.go.jp/jma/kishou/info/coment.html)
+### Weather data credits
 
-Japanese locality names use HeartRails Geo API. The source is the Location Reference Information Download Service of Japan's Ministry of Land, Infrastructure, Transport and Tourism, as adapted by HeartRails. [HeartRails Geo API](https://geoapi.heartrails.com/api.html) · [MLIT Location Reference Information](https://nlftp.mlit.go.jp/isj/)
-
-The overview uses JMA's forecast report for the resolved forecast office. The chart uses JMA's latest monochrome observed surface analysis for Japan and nearby waters. The device scales the original chart to fit the display. [JMA forecast reports](https://www.jma.go.jp/bosai/forecast/) · [JMA weather charts](https://www.jma.go.jp/bosai/weather_map/) · [JMA data terms](https://www.jma.go.jp/jma/kishou/info/coment.html)
+- Weather data by Open-Meteo.com under CC BY 4.0. Miruba rounds and formats values for the display. The default hosted API is for non-commercial use. [Open-Meteo](https://open-meteo.com/) · [Data license](https://open-meteo.com/en/license) · [API terms](https://open-meteo.com/en/terms)
+- The Japan Meteorological Agency supplies the regional forecasts, forecast reports, and observed surface charts. Miruba selects and formats forecast text and scales the original charts to fit the display. [JMA forecasts and reports](https://www.jma.go.jp/bosai/forecast/) · [JMA weather charts](https://www.jma.go.jp/bosai/weather_map/) · [JMA website terms](https://www.jma.go.jp/jma/en/copyright.html)
+- Japanese locality names come from HeartRails Geo API, which adapts data from the Location Reference Information Download Service of Japan's Ministry of Land, Infrastructure, Transport and Tourism. The **Device information** (端末情報) screen carries the credit required by HeartRails. [HeartRails Geo API](https://geoapi.heartrails.com/api.html) · [MLIT Location Reference Information](https://nlftp.mlit.go.jp/isj/)
 
 ## Secrets, migration, and database care
 

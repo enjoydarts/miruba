@@ -77,7 +77,7 @@ The current view also shows feels-like temperature, sea-level pressure, wind dir
 
 Open **Overview** (概況) to read the JMA forecast report for the current forecast office. Use the previous and next controls to page through long reports. Open **Weather chart** (天気図) to view the latest observed surface chart for Japan and nearby waters, with its observation time in JST. Tap the chart or **Enlarge** (拡大) to use the full display height. Tap **Back** (戻る) to return to the chart tab. Both tabs fetch their content when opened. [JMA regional forecasts](https://www.jma.go.jp/bosai/forecast/) · [JMA weather charts](https://www.jma.go.jp/bosai/weather_map/)
 
-The page refreshes every 15 minutes while it is open. Use **Refresh weather** (天気を更新) to request the latest snapshot from the Worker. The Worker uses a recent location shared by the deployment operator. See [live weather configuration](operations.md#live-weather-configuration) for setup.
+The page refreshes every 15 minutes while it is open. Use **Refresh weather** (天気を更新) to request the latest snapshot from the Worker. The Worker uses a recent location shared by the deployment operator. [Live weather configuration](operations.md#live-weather-configuration) · [Weather data credits](operations.md#weather-data-credits)
 
 ## Battery
 
