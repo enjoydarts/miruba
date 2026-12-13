@@ -200,6 +200,12 @@ class App {
     }
     return configured_;
   }
+  void clearBoard() {
+    // Construct directly in app storage. A Board holds sixty points for each symbol.
+    new (&board_) tab5::Board{};
+    selection_.reset();
+    page_ = 0;
+  }
   void publishConfig(const DeviceConfig& next, bool wifiOnly = false) {
     if (configMutex_)
       xSemaphoreTake(configMutex_, portMAX_DELAY);
@@ -213,9 +219,7 @@ class App {
     refreshRequested_ = true;
     if (!wifiOnly) {
       rateLimitUntil_ = 0;
-      board_ = tab5::Board{};
-      selection_.reset();
-      page_ = 0;
+      clearBoard();
     }
     brightness_ = config_.brightness;
     dim_ = config_.night;
@@ -233,9 +237,7 @@ class App {
     configured_ = false;
     refreshRequested_ = false;
     rateLimitUntil_ = 0;
-    board_ = tab5::Board{};
-    selection_.reset();
-    page_ = 0;
+    clearBoard();
   }
   uint32_t copyConfig(DeviceConfig& copy, uint32_t& endpointGeneration) {
     if (configMutex_)
@@ -1335,11 +1337,8 @@ class App {
       if (xQueueReceive(networkQueue_, &message, 0) == pdTRUE && message) {
         if (message->configGeneration == configGeneration_) {
           strlcpy(status_, message->status, sizeof(status_));
-          if (message->clearBoard) {
-            board_ = tab5::Board{};
-            selection_.reset();
-            page_ = 0;
-          }
+          if (message->clearBoard)
+            clearBoard();
           if (message->retryAfter)
             rateLimitUntil_ = now + message->retryAfter * 1000u;
           if (message->hasBoard) {
