@@ -75,9 +75,13 @@ Use the **Weather** (天気) control to switch from the market board. Choose **N
 
 The current view also shows feels-like temperature, sea-level pressure, wind direction and speed, gusts, precipitation amount, and the current hour's precipitation probability where available. The hourly view includes precipitation probability, humidity, and wind speed. The weekly view includes daily precipitation probability and maximum wind speed.
 
-Open **Overview** (概況) to read the JMA forecast report for the current forecast office and see when it was issued. Open **Weather chart** (天気図) to view the latest observed surface chart for Japan and nearby waters, with its observation time in JST. These tabs fetch their content when opened. [JMA regional forecasts](https://www.jma.go.jp/bosai/forecast/) · [JMA weather charts](https://www.jma.go.jp/bosai/weather_map/)
+Open **Overview** (概況) to read the JMA forecast report for the current forecast office. Use the previous and next controls to page through long reports. Open **Weather chart** (天気図) to view the latest observed surface chart for Japan and nearby waters, with its observation time in JST. Tap the chart or **Enlarge** (拡大) to use the full display height. Tap **Back** (戻る) to return to the chart tab. Both tabs fetch their content when opened. [JMA regional forecasts](https://www.jma.go.jp/bosai/forecast/) · [JMA weather charts](https://www.jma.go.jp/bosai/weather_map/)
 
 The page refreshes every 15 minutes while it is open. Use **Refresh weather** (天気を更新) to request the latest snapshot from the Worker. The Worker uses a recent location shared by the deployment operator. See [live weather configuration](operations.md#live-weather-configuration) for setup.
+
+## Battery
+
+The status bar shows the estimated battery percentage. A lightning mark indicates that the Tab5 reports active battery charging. The percentage is shown as `--%` when the device lacks a valid battery reading. [Tab5 power management](https://docs.m5stack.com/en/arduino/m5tab5/power)
 
 ## Provision over USB
 
