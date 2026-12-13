@@ -1,0 +1,36 @@
+# Architecture
+
+Miruba has two entry points. The Tab5 firmware renders the desk display and handles local input. A Cloudflare Worker handles both device HTTP requests and scheduled market collection.
+
+```mermaid
+flowchart LR
+    Tab5[Tab5 firmware] <-->|HTTPS API v1| API[Worker fetch handler]
+    Cron[Cron Trigger] --> Jobs[Worker scheduled handler]
+    Jobs <--> Markets[EODHD and J-Quants]
+    Jobs --> D1[(D1)]
+    API <--> D1
+    API --> Weather[Vistink and weather providers]
+    API <--> Cache[Workers Cache API]
+```
+
+## Market collection and display
+
+1. The live Cron Trigger invokes the Worker every minute in UTC. The scheduler uses trading calendars, the collection mode, retry state, and provider budgets to decide which work is due. The tick frequency is independent of the upstream quote delay. [Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
+2. D1 records collection attempts and budget reservations before an upstream request. Ingestion normalizes successful observations into quotes and daily closes and prepares a board generation. D1 also stores device registrations, per-device favorites, and request limits. [Worker entry point](../server/src/index.ts) · [Scheduler](../server/src/scheduler.ts) · [D1 migrations](../server/migrations/) · [D1 binding](https://developers.cloudflare.com/d1/worker-api/)
+3. The Tab5 polls the authenticated API for one compact board snapshot. Favorite summaries and details also use stored market data. Live catalog searches can call an upstream provider. Price integers, observation times, and data quality indicators are defined by the versioned protocol. [Device protocol](protocol.md) · [OpenAPI](../contracts/openapi.json)
+
+## Weather
+
+In live mode, the Worker maps a recent Vistink position to point forecasts from Open-Meteo. For Japanese locations it uses HeartRails Geo API for Japanese locality names and selects a JMA forecast area. JMA regional forecast text, the overview, and the surface chart have separate presentation paths. The chart endpoint returns the original PNG with its observation timestamp, and the Tab5 scales it for the screen.
+
+The Worker uses the Workers Cache API for selected weather results. Its cache is local to the Cloudflare data center handling the request. Weather is enabled for one configured device, which authenticates before the Worker looks up live weather data. [Weather implementation](../server/src/weather.ts) · [JMA chart implementation](../server/src/jma-weather.ts) · [Cloudflare Cache API](https://developers.cloudflare.com/workers/runtime-apis/cache/) · [Operator setup and data credits](operations.md#live-weather-configuration)
+
+## Firmware
+
+The M5Stack Tab5 application is C++ on the Arduino ESP32 core. It keeps network work off the touch and display loop, validates responses before replacing displayed snapshots, and uses shared layout and decoding code with host-side checks. Its standard and A164 builds use the same device protocol. [Application](../firmware/MirubaTab5/src/App.hpp) · [Shared firmware logic](../firmware/shared/) · [Build and provisioning guide](firmware.md)
+
+## Environments and source layout
+
+- **Replay** uses synthetic scenarios and a local D1 database. It runs without provider credentials or a remote Cron Trigger. [Quick start](../START_HERE.md)
+- **Live** uses separate credentials and a dedicated D1 database. The checked-in Cloudflare configuration declares its Worker, binding, optional hostname, and live Cron Trigger. [Cloudflare configuration](../server/cloudflare.config.ts) · [Live setup](operations.md#live-configuration)
+- **Verification** runs schema, host, Worker, and integration checks with synthetic data. Firmware builds use the pinned toolchain, and `make release` packages the binaries and checksums for the checked-out commit. [Contributing](../CONTRIBUTING.md) · [Build dependencies](dependencies.md)

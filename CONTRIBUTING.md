@@ -2,6 +2,8 @@
 
 Use a local replay scene or a synthetic upstream when developing. A useful bug report includes the relevant commit, reproduction steps, expected behavior, and observed output. For hardware reports, include the Tab5 revision, firmware variant, and board core version. Redact provisioning lines, device tokens, provider credentials, Wi-Fi settings, and device dumps.
 
+For a contribution, fork the repository, branch from `main`, and open a pull request with the purpose of the change and its verification results. Keep public screenshots and fixtures synthetic. Use the [security policy](SECURITY.md) for vulnerability reports and follow the [code of conduct](CODE_OF_CONDUCT.md) in project discussions.
+
 ## Local checks
 
 Requirements include Node.js 24 or later, Python 3.11 or later, a C++17 compiler, and Arduino CLI for firmware targets.
@@ -26,4 +28,4 @@ Use `make legacy-compare` with Go 1.24 or later to compare the retained referenc
 
 CI runs on synthetic data and builds firmware for the Tab5 P4. Submit contract changes with producer, consumer, and fixture updates. Add a new API version for breaking wire changes.
 
-See [build dependencies](docs/dependencies.md) for upstream projects and license information.
+See the [architecture](docs/architecture.md) for the server and firmware boundaries and [build dependencies](docs/dependencies.md) for upstream projects and license information.

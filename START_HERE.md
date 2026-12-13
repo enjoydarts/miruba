@@ -24,7 +24,9 @@ npm run admin -- devices add --label desk
 npm run dev
 ```
 
-The local Worker uses the `replay` configuration and local D1. The device-add command prints a one-time Bearer token; copy it directly into the local device or test process and keep it private. Use one of the six bundled scenes (`morning`, `tokyo`, `lunch`, `partial`, `us`, `weekend`) through the development configuration. The synthetic Tokyo scene shows Nikkei 225 at 52,364.00, up 0.30%.
+The local Worker uses the `replay` configuration and local D1. Open `/healthz` and `/readyz` on the local URL printed by the CLI. These endpoints can be checked in a browser without a Tab5. The device-add command prints a one-time bearer token. Keep it private and copy it directly into the local API client. Authenticated board requests use the `/v1/board` endpoint described in the [API protocol](docs/protocol.md).
+
+Set `MARKET_REPLAY` when starting the Worker to choose a scene. For example, `MARKET_REPLAY=lunch npm run dev` displays the synthetic midday break. The six scenes are `morning`, `tokyo`, `lunch`, `partial`, `us`, and `weekend`. The default `tokyo` scene shows a synthetic Nikkei 225 at 52,364.00, up 0.30%.
 
 ## Check the implementation
 
@@ -40,4 +42,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the full local workflow, test coverag
 
 ## Next
 
-Read [operations](docs/operations.md) before configuring live data or preparing Cloudflare resources. Live mode uses distinct resources and secrets. Production deployment, account changes, DNS changes, and billing changes are outside this local development procedure.
+See the [firmware guide](docs/firmware.md) to build and provision a Tab5. The device needs a reachable HTTPS origin, so plan its TLS and network setup separately from the browser-based local checks. Read [operations](docs/operations.md) before configuring live data or preparing Cloudflare resources. Live mode uses distinct resources and secrets.
