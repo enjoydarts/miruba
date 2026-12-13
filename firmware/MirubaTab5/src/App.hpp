@@ -100,6 +100,8 @@ class App {
   int touchX_ = 0, touchY_ = 0;
   uint32_t touchPresses_ = 0;
   uint32_t keyboardEvents_ = 0;
+  int listTouchX_ = -1, listTouchY_ = -1;
+  int listRawX_ = -1, listRawY_ = -1;
   tab5::Target touchTarget_{tab5::Hit::None, -1};
   tab5::Symbol touchMain_ = tab5::Symbol::GSPC;
   int touchPage_ = 0;
@@ -748,13 +750,22 @@ class App {
             supported += wifiSettings_.networks[index].supported;
 #if MIRUBA_HAS_KEYBOARD
           const bool keyboardReady = hasKeyboard_;
+          m5::unit::tab5_keyboard::Mode keyboardMode{};
+          m5::unit::tab5_keyboard::RgbMode rgbMode{};
+          uint8_t queueDepth = 0;
+          const int keyMode = keyboardReady && keyboard_.readMode(keyboardMode) ? int(keyboardMode) : -1;
+          const int ledMode = keyboardReady && keyboard_.readRgbMode(rgbMode) ? int(rgbMode) : -1;
+          const int pendingKeys = keyboardReady && keyboard_.readEventCount(queueDepth) ? int(queueDepth) : -1;
 #else
           const bool keyboardReady = false;
+          const int keyMode = -1, ledMode = -1, pendingKeys = -1;
 #endif
-          Serial.printf("TAB5 INPUT touch=%u presses=%lu keyboard=%u events=%lu page=%u ssids=%u supported=%u\n",
+          Serial.printf("TAB5 INPUT touch=%u presses=%lu keyboard=%u events=%lu page=%u ssids=%u supported=%u "
+                        "x=%d y=%d rawx=%d rawy=%d keymode=%d ledmode=%d pending=%d\n",
                         unsigned(M5.Touch.isEnabled()), static_cast<unsigned long>(touchPresses_),
                         unsigned(keyboardReady), static_cast<unsigned long>(keyboardEvents_),
-                        unsigned(wifiSettings_.page), wifiSettings_.count, supported);
+                        unsigned(wifiSettings_.page), wifiSettings_.count, supported,
+                        listTouchX_, listTouchY_, listRawX_, listRawY_, keyMode, ledMode, pendingKeys);
           clearInput();
           continue;
         }
@@ -1279,6 +1290,7 @@ class App {
     cfg.mode = m5::unit::tab5_keyboard::Mode::HID;
     cfg.start_periodic = true;
     cfg.irq_pin = -1;
+    cfg.interval_ms = 20;
     keyboard_.config(cfg);
     Wire.end();
     if (!Wire.begin(0, 1, keyboard_.component_config().clock))
@@ -1425,6 +1437,13 @@ class App {
         swallowTouch_ = true;
       } else if (!touchWasDown_) {
         ++touchPresses_;
+        if (wifiSettings_.page == WifiSettings::Page::List) {
+          const auto raw = M5.Touch.getTouchPointRaw();
+          listTouchX_ = detail.x;
+          listTouchY_ = detail.y;
+          listRawX_ = raw.x;
+          listRawY_ = raw.y;
+        }
         touchX_ = detail.x;
         touchY_ = detail.y;
         lastTouch_ = now;
