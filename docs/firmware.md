@@ -61,6 +61,12 @@ Adjust `OUT` to the corresponding `-a164` directory for a keyboard build. Verify
 
 After the probe checks, repeat the upload command with `SKETCH=MirubaTab5` and its matching output. To recover, return the P4 to download mode and upload a known-good build for that unit. For the factory firmware use the official image for the hardware revision. Keep the matching app, bootloader, partition binaries, and board identifier together.
 
+## Favorites
+
+Open **Favorites** (お気に入り), then **Ticker search** (銘柄検索) from the market board. Use the on-screen keyboard to enter a ticker, security code, or company name in Latin characters. The A164 edition also accepts text input from the physical keyboard. The catalog includes built-in indicators and supported US and Tokyo listings. Include the exchange suffix to distinguish listings, such as `AAPL.US` and `7203.TSE`. Select **Add** (追加) to save a result. The server stores up to eight favorites for each registered device.
+
+Open a saved ticker to view its latest available price, change from the previous close, and 5-, 20-, and 60-day closing-price charts. Use the timestamps and quote labels to see when the price was observed. A newly added ticker may show placeholders while the server collects its first data. Use **Refresh** to reload the latest stored quote. Remove a ticker from the favorites screen.
+
 ## Provision over USB
 
 The device needs a reachable HTTPS origin, a trusted TLS certificate, an issued device token, and a 2.4 GHz Wi-Fi network. Register the hostname and optional port, for example `https://miruba.example.com:8443`. The firmware appends `/v1/board`.

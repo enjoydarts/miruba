@@ -9,8 +9,18 @@ int main(){
     assert(hit(r.x,r.y+r.h).hit==Hit::None);
   }
   assert(hit(887,0).hit==Hit::None && hit(888,0).hit==Hit::FX);
-  assert(hit(1000,703).hit==Hit::Diagnostic && hit(1000,704).hit==Hit::None);
-  assert(hit(290,650).hit==Hit::D5 && hit(540,108).hit==Hit::Pin);
+  struct Control { Rect box; Hit target; };
+  const Control footer[] = {
+    {automatic, Hit::Auto}, {period5, Hit::D5}, {period20, Hit::D20}, {period60, Hit::D60},
+    {refresh, Hit::Refresh}, {pages, Hit::Page}, {favorites, Hit::Favorites}, {diagnostic, Hit::Diagnostic},
+  };
+  for (const auto& [box, target] : footer) {
+    assert(hit(box.x, box.y).hit == target);
+    assert(hit(box.x + box.w - 1, box.y + box.h - 1).hit == target);
+    assert(hit(box.x + box.w, box.y).hit == Hit::None);
+    assert(hit(box.x, box.y + box.h).hit == Hit::None);
+  }
+  assert(hit(540,108).hit==Hit::Pin);
   for(int flag=0;flag<2;flag++)for(int i=0;i<(flag?10:7);i++){
     auto main=static_cast<Symbol>(i);auto r=visibleRows(main,flag!=0);
     assert(r.count==5+3*flag+(main==Symbol::USDJPY?1:0));

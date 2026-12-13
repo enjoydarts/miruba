@@ -3,6 +3,7 @@ import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test"
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { serve } from "../src/api.ts";
 import type { Env } from "../src/env.ts";
+import { runScheduled } from "../src/scheduler.ts";
 
 const DB = (runtimeEnv as unknown as Env).DB;
 
@@ -16,11 +17,12 @@ async function device() {
   return { id, token };
 }
 
-async function get(path: string, token?: string, overrides: Partial<Env> = {}, source = "192.0.2.50") {
+async function get(path: string, token?: string, overrides: Partial<Env> = {},
+  source = "192.0.2.50", method = "GET") {
   const headers: Record<string, string> = { "CF-Connecting-IP": source, "Accept-Encoding": "identity" };
   if (token) headers.Authorization = `Bearer ${token}`;
   const ctx = createExecutionContext();
-  const response = await serve(new Request("http://miruba.test" + path, { headers }), { DB, ...overrides }, ctx);
+  const response = await serve(new Request("http://miruba.test" + path, { headers, method }), { DB, ...overrides }, ctx);
   await waitOnExecutionContext(ctx);
   return response;
 }
@@ -28,6 +30,121 @@ async function get(path: string, token?: string, overrides: Partial<Env> = {}, s
 afterEach(() => vi.restoreAllMocks());
 
 describe("device HTTP API on local D1", () => {
+  it("searches, saves, reads and removes a replay favorite for one device", async () => {
+    let now = Date.parse("2026-12-11T01:15:00Z");
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const upstream = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected provider call"));
+    const first = await device();
+    const second = await device();
+    const list = "/v1/favorites";
+    const detail = list + "/AAPL.US";
+    const call = (path: string, token?: string, method = "GET") => {
+      now += 1000;
+      return get(path, token, {}, "192.0.2.51", method);
+    };
+    expect((await call("/v1/tickers?q=AAPL")).status).toBe(401);
+    expect((await call("/v1/tickers?q=AAPL&q=MSFT", first.token)).status).toBe(400);
+    const search = await call("/v1/tickers?q=AAPL.US", first.token);
+    expect(search.status).toBe(200);
+    const found = await search.json() as { items: { ticker: string; name: string }[] };
+    const apple = found.items.find((item) => item.ticker === "AAPL.US");
+    expect(apple?.name).toBeTruthy();
+    expect(await (await call(list, first.token)).json()).toEqual({ items: [] });
+    expect(await (await call(detail, first.token, "PUT")).json()).toEqual({ items: [apple] });
+    expect(await (await call(detail, first.token, "PUT")).json()).toEqual({ items: [apple] });
+    expect(await (await call(list, second.token)).json()).toEqual({ items: [] });
+    expect((await call(detail, second.token)).status).toBe(404);
+    const result = await call(detail, first.token);
+    expect(result.status).toBe(200);
+    const favorite = await result.json() as {
+      ticker: string; quote: { id: string; price_e4: number; series: { d: string; c: number }[] };
+    };
+    expect(favorite).toMatchObject({ ticker: "AAPL.US", quote: { id: "AAPL.US", source: "fixture" } });
+    expect(favorite.quote.price_e4).toBeGreaterThan(0);
+    expect(favorite.quote.series.length).toBeGreaterThan(0);
+    expect(await (await call(detail, first.token, "DELETE")).json()).toEqual({ items: [] });
+    expect((await call(detail, first.token)).status).toBe(404);
+    expect((await call("/v1/board", first.token)).status).toBe(200);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("shares provider work across devices and serves live favorite prices from D1", async () => {
+    const at = Date.parse("2026-12-11T14:59:00Z");
+    let now = at;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const requested: string[] = [];
+    const upstream = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      const path = url.pathname;
+      requested.push(path);
+      if (path.startsWith("/api/search/")) {
+        expect(path).toBe("/api/search/AAPL");
+        expect(url.searchParams.get("exchange")).toBe("US");
+        return Response.json([
+          { Code: "AAPL", Exchange: "US", Name: "Apple Inc.", Type: "Common Stock", Currency: "USD" },
+          { Code: "AAPL", Exchange: "LSE", Name: "Apple Inc.", Type: "Common Stock", Currency: "GBP" },
+          { Code: "AAP", Exchange: "US", Name: "Advance Auto Parts", Type: "Common Stock", Currency: "USD" },
+        ]);
+      }
+      if (path === "/api/eod/AAPL.US") {
+        return Response.json([
+          { date: "2026-12-09", close: 96 },
+          { date: "2026-12-10", close: 100 },
+        ]);
+      }
+      if (path === "/api/real-time/AAPL.US") {
+        return Response.json({
+          code: "AAPL.US", timestamp: Math.floor(at / 1000) - 900, close: 105, previousClose: 100,
+        });
+      }
+      return Response.json([]);
+    });
+    const live = {
+      MARKET_MODE: "live", MARKET_SCHEDULE: "active", MARKET_COLLECTION_PAUSED: "false",
+      MARKET_EOD_UNITS_DAY: "1000", EODHD_API_TOKEN: "fixture-eod",
+    };
+    const first = await device();
+    const second = await device();
+    const tickerPath = "/v1/favorites/AAPL.US";
+    const call = (path: string, token: string, method = "GET") => {
+      now += 1000;
+      return get(path, token, live, "192.0.2.52", method);
+    };
+    expect(await (await call("/v1/tickers?q=AAPL.US", first.token)).json())
+      .toEqual({ items: [{ ticker: "AAPL.US", name: "Apple Inc." }] });
+    expect((await call("/v1/tickers?q=aapl.us", second.token)).status).toBe(200);
+    expect(requested.filter((path) => path.startsWith("/api/search/"))).toHaveLength(1);
+    const searchCharge = await DB.prepare(`SELECT sum(units) AS units FROM job_attempts
+      WHERE provider='eodhd' AND dataset='search'`).first<number>("units");
+    expect(searchCharge).toBe(1);
+    expect((await call(tickerPath, first.token, "PUT")).status).toBe(200);
+    expect((await call(tickerPath, second.token, "PUT")).status).toBe(200);
+    expect(await (await call(tickerPath, first.token)).json())
+      .toMatchObject({ quote: { kind: "missing" } });
+    expect(requested).toHaveLength(1);
+
+    now = at + 60000;
+    await Promise.all(Array.from({ length: 2 }, () => runScheduled({ DB, ...live }, now, fetch, () => now)));
+    expect(requested.filter((path) => path === "/api/eod/AAPL.US")).toHaveLength(1);
+    expect(requested.filter((path) => path === "/api/real-time/AAPL.US")).toHaveLength(1);
+    const beforeRead = upstream.mock.calls.length;
+    for (const { token } of [first, second]) {
+      expect(await (await call(tickerPath, token)).json()).toMatchObject({
+        ticker: "AAPL.US",
+        quote: { id: "AAPL.US", kind: "delayed", source: "eodhd", price_e4: 1050000,
+          prev_e4: 1000000, change_bp: 500, series: [{ d: "2026-12-09", c: 960000 }, { d: "2026-12-10", c: 1000000 }] },
+      });
+    }
+    expect(upstream).toHaveBeenCalledTimes(beforeRead);
+
+    expect((await call(tickerPath, first.token, "DELETE")).status).toBe(200);
+    await DB.prepare("UPDATE devices SET revoked_s=? WHERE device_id=?")
+      .bind(Math.floor(now / 1000), second.id).run();
+    now += 15 * 60000;
+    await runScheduled({ DB, ...live }, now, fetch, () => now);
+    expect(requested.filter((path) => path === "/api/real-time/AAPL.US")).toHaveLength(1);
+  });
+
   it("uses durable rolling limits, rejects revoked tokens and keeps health minimal", async () => {
     const now = Date.parse("2026-12-11T01:15:00Z");
     const time = vi.spyOn(Date, "now").mockReturnValue(now);

@@ -38,4 +38,21 @@ int main(int argc, char** argv) {
   assert(!tab5::acceptsBoard(previous, updated, updated.generatedAt + 121));
   updated.quotes[index].day -= 1;
   assert(!tab5::acceptsBoard(previous, updated, updated.generatedAt));
+
+  const std::string favorite = R"json({
+    "id":"AAPL.US","kind":"delayed","quality":"ok","source":"fixture",
+    "day":"2026-12-11","as_of":"2026-12-11T15:00:00Z","fetched_at":"2026-12-11T15:00:30Z",
+    "price_e4":1050000,"prev_e4":1000000,"change_bp":500,
+    "series":[{"d":"2026-12-10","c":1000000}]
+  })json";
+  tab5::detail::Json entry;
+  tab5::detail::Parser parser(favorite.data(), favorite.size());
+  assert(parser.parse(entry));
+  int64_t generated;
+  assert(tab5::detail::timestamp("2026-12-11T15:00:30Z", generated));
+  tab5::Quote favoriteQuote;
+  assert(!tab5::detail::parseQuote(entry, favoriteQuote, true, generated));
+  assert(tab5::detail::parseQuote(entry, favoriteQuote, true, generated, true));
+  assert(favoriteQuote.custom && std::string(favoriteQuote.ticker) == "AAPL.US");
+  assert(favoriteQuote.price == 1050000 && favoriteQuote.seriesCount == 1);
 }

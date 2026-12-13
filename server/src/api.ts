@@ -1,4 +1,5 @@
-import { loadBoard, replayNames } from "./board.ts";
+import { favoriteQuote, loadBoard, replayNames } from "./board.ts";
+import { addFavorite, favoriteItems, favoriteJobSymbol, getFavorite, readFavoriteCache, removeFavorite, searchFavorites } from "./favorites.ts";
 import type { D1Database } from "./database.ts";
 import type { Env } from "./env.ts";
 
@@ -62,11 +63,15 @@ async function reserveDevice(db: D1Database, token: string, now: number, firmwar
         AND EXISTS (SELECT 1 FROM request_limits WHERE bucket_key=?4 AND requested_ms=?5 AND event_id=?6)`,
   ).bind(nowS, firmware, hash, key, now, args[2]);
   const [entered] = await db.batch([reserve, touch]);
-  if (entered.meta.changes) return "accepted";
+  if (entered.meta.changes) {
+    const device = await db.prepare("SELECT device_id FROM devices WHERE token_sha256=? AND revoked_s IS NULL")
+      .bind(hash).first<{ device_id: string }>();
+    return device ? { status: "accepted" as const, deviceId: device.device_id } : { status: "unauthorized" as const };
+  }
   const active = await db.prepare(
     "SELECT 1 FROM devices WHERE token_sha256=? AND revoked_s IS NULL",
   ).bind(hash).first();
-  return active ? "limited" : "unauthorized";
+  return active ? { status: "limited" as const } : { status: "unauthorized" as const };
 }
 
 function cleanRateHistory(db: D1Database, now: number, ctx: ExecutionContext) {
@@ -80,16 +85,37 @@ function cleanRateHistory(db: D1Database, now: number, ctx: ExecutionContext) {
 export async function serve(request: Request, env: Env, ctx: ExecutionContext) {
   const url = new URL(request.url);
   const path = url.pathname;
-  if (path !== "/healthz" && path !== "/readyz" && path !== "/v1/board") {
-    return failure(404, "not_found");
-  }
-  if (request.method !== "GET") {
+  if (["/healthz", "/readyz", "/v1/board"].includes(path) && request.method !== "GET") {
     return failure(405, "method_not_allowed", { Allow: "GET" });
   }
-  if (request.url.includes("?") || request.body !== null ||
+  const searchRoute = path === "/v1/tickers";
+  const listRoute = path === "/v1/favorites";
+  const favoriteMatch = /^\/v1\/favorites\/([^/]+)$/.exec(path);
+  if (path !== "/healthz" && path !== "/readyz" && path !== "/v1/board" &&
+      !searchRoute && !listRoute && !favoriteMatch) {
+    return failure(404, "not_found");
+  }
+  const allowedMethod = path === "/v1/board" || searchRoute || listRoute ? "GET" : null;
+  if (allowedMethod && request.method !== allowedMethod && !(favoriteMatch && ["PUT", "DELETE"].includes(request.method))) {
+    return failure(405, "method_not_allowed", { Allow: allowedMethod });
+  }
+  if (favoriteMatch && !["GET", "PUT", "DELETE"].includes(request.method)) {
+    return failure(405, "method_not_allowed", { Allow: "GET, PUT, DELETE" });
+  }
+  const queryKeys = [...url.searchParams.keys()];
+  const allowsEmptyBody = !!favoriteMatch && ["PUT", "DELETE"].includes(request.method);
+  if ((request.body !== null && !allowsEmptyBody) ||
       request.headers.has("Transfer-Encoding") ||
-      (request.headers.get("Content-Length") !== null && request.headers.get("Content-Length") !== "0")) {
+      (request.headers.get("Content-Length") !== null && request.headers.get("Content-Length") !== "0") ||
+      (["/healthz", "/readyz", "/v1/board"].includes(path) && request.url.includes("?")) ||
+      (!searchRoute && queryKeys.length > 0) ||
+      (searchRoute && (queryKeys.length !== 1 || queryKeys[0] !== "q" || !url.searchParams.get("q")))) {
     return failure(400, "bad_request");
+  }
+  if (request.body !== null && allowsEmptyBody) {
+    const reader = request.body.getReader();
+    const chunk = await reader.read();
+    if (!chunk.done) return failure(400, "bad_request");
   }
   if (path === "/healthz") return json({ status: "ok" });
 
@@ -111,16 +137,48 @@ export async function serve(request: Request, env: Env, ctx: ExecutionContext) {
     return failure(400, "bad_request");
   }
   const match = authorization?.match(/^Bearer ([A-Za-z0-9_-]{43})$/i);
+  let deviceId: string | null = null;
   try {
     cleanRateHistory(env.DB, now, ctx);
     if (!match) return await unauthorized(request, env.DB, now);
     const reservation = await reserveDevice(env.DB, match[1], now, firmware);
-    if (reservation === "unauthorized") return await unauthorized(request, env.DB, now);
-    if (reservation === "limited") return failure(429, "rate_limited", { "Retry-After": "60" });
+    if (reservation.status === "unauthorized") return await unauthorized(request, env.DB, now);
+    if (reservation.status === "limited") return failure(429, "rate_limited", { "Retry-After": "60" });
+    deviceId = reservation.deviceId;
   } catch {
     return failure(500, "internal");
   }
   try {
+    const nowS = Math.floor(now / 1000);
+    if (!deviceId) return failure(500, "internal");
+
+    if (searchRoute) {
+      const query = url.searchParams.get("q")!;
+      if (query.trim().length > 48) return failure(400, "bad_query");
+      return json({ items: await searchFavorites(env, env.DB, query, nowS) });
+    }
+    if (listRoute) return json({ items: await favoriteItems(env.DB, deviceId) });
+    if (favoriteMatch) {
+      let ticker: string;
+      try { ticker = decodeURIComponent(favoriteMatch[1]).toUpperCase(); }
+      catch { return failure(400, "bad_ticker"); }
+      if (!/^[A-Z0-9][A-Z0-9._-]{0,31}\.[A-Z0-9]{2,8}$/.test(ticker)) return failure(400, "bad_ticker");
+      if (request.method === "PUT") {
+        const added = await addFavorite(env.DB, deviceId, ticker, nowS, env.MARKET_MODE !== "live");
+        if (added === "unknown") return failure(404, "unknown_ticker");
+        if (added === "full") return failure(409, "favorites_full");
+        return json({ items: await favoriteItems(env.DB, deviceId) });
+      }
+      if (request.method === "DELETE") {
+        await removeFavorite(env.DB, deviceId, ticker);
+        return json({ items: await favoriteItems(env.DB, deviceId) });
+      }
+      const favorite = await getFavorite(env.DB, deviceId, ticker);
+      if (!favorite) return failure(404, "unknown_ticker");
+      const cache = env.MARKET_MODE === "live" ? await readFavoriteCache(env.DB, favoriteJobSymbol(ticker)) : null;
+      const quote = favoriteQuote(cache ?? { bars: [], quotes: [], states: [] }, favorite, now, env, env.MARKET_MODE !== "live");
+      return json({ ticker, name: favorite.name, quote });
+    }
     const board = await loadBoard(env, now);
     return board ? json(board) : failure(503, "not_ready");
   } catch {

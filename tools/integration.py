@@ -98,6 +98,26 @@ def admin(env, *args):
     return cli(env, "node", "scripts/admin.ts", *args)
 
 
+def favorites_roundtrip(port, token):
+    ticker = "AAPL.US"
+    collection = "/v1/favorites"
+    detail = collection + "/" + ticker
+    results = json.loads(expect(port, "/v1/tickers?q=AAPL.US", 200, token))
+    selected = next(item for item in results["items"] if item["ticker"] == ticker)
+    saved = json.loads(expect(port, detail, 200, token, "PUT"))
+    assert saved == {"items": [selected]}
+    model = json.loads(expect(port, detail, 200, token))
+    Draft202012Validator(
+        {"components": CONTRACT["components"], "$ref": "#/components/schemas/FavoriteQuote"},
+        format_checker=FormatChecker(),
+    ).validate(model)
+    assert model["quote"]["id"] == ticker and model["quote"]["source"] == "fixture"
+    assert model["quote"]["series"][-1]["d"] < model["quote"]["day"]
+    time.sleep(1.05)
+    assert json.loads(expect(port, detail, 200, token, "DELETE")) == {"items": []}
+    print("Worker replay ticker search, favorite mutations and quote HTTP framing: OK")
+
+
 def max_live_board(env, state, folder, decoder):
     live = dict(env, MARKET_COLLECTION_PAUSED="true", MARKET_EXTRA_US="true",
                 EODHD_API_TOKEN="synthetic-no-upstream")
@@ -151,6 +171,7 @@ def main():
         cli(env, *migration)
         token = admin(env, "devices", "add", "--label", "integration")
         tokyo_token = admin(env, "devices", "add", "--label", "tokyo")
+        favorites_token = admin(env, "devices", "add", "--label", "favorites")
         assert len(token) == 43
         cli(env, *migration)
 
@@ -175,6 +196,8 @@ def main():
                 path.write_bytes(body)
                 decoded = subprocess.check_output([decoder, path, "800", "120"], text=True)
                 assert decoded.startswith(f"{board['focus']}, ")
+                if scene == "morning":
+                    favorites_roundtrip(port, favorites_token)
                 if scene == "tokyo":
                     assert decoded.splitlines() == [
                         "N225, 52,364.00, +0.30% mode=replay", "selected=TOPX",

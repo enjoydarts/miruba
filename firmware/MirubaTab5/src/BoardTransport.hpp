@@ -100,18 +100,20 @@ inline esp_err_t receive(esp_http_client_event_t* event) {
 
 } // namespace transport
 
-inline FetchResult fetchBoard(const DeviceConfig& config, uint8_t* buffer, size_t capacity) {
+inline FetchResult fetchApi(const DeviceConfig& config, const char* path, esp_http_client_method_t method,
+                            uint8_t* buffer, size_t capacity) {
   if (!buffer || capacity == 0 || capacity > 32768 ||
-      std::strncmp(config.origin, "https://", 8) != 0) {
+      std::strncmp(config.origin, "https://", 8) != 0 || !path || path[0] != '/' ||
+      std::strlen(path) > 256) {
     return {FetchError::Protocol, 0, 0, 0};
   }
 
-  char url[sizeof(config.origin) + sizeof("/v1/board")];
-  snprintf(url, sizeof url, "%s/v1/board", config.origin);
+  char url[sizeof(config.origin) + 258];
+  snprintf(url, sizeof url, "%s%s", config.origin, path);
   transport::Transfer transfer{buffer, capacity};
   esp_http_client_config_t options{};
   options.url = url;
-  options.method = HTTP_METHOD_GET;
+  options.method = method;
   options.transport_type = HTTP_TRANSPORT_OVER_SSL;
   options.timeout_ms = 5000;
   options.disable_auto_redirect = true;
@@ -180,6 +182,10 @@ inline FetchResult fetchBoard(const DeviceConfig& config, uint8_t* buffer, size_
   }
   esp_http_client_cleanup(client);
   return result;
+}
+
+inline FetchResult fetchBoard(const DeviceConfig& config, uint8_t* buffer, size_t capacity) {
+  return fetchApi(config, "/v1/board", HTTP_METHOD_GET, buffer, capacity);
 }
 
 } // namespace miruba

@@ -1,12 +1,13 @@
 import { commitMarketUpdates, pruneRetention, readBoardCache, readProviderState, reserveAttempt, upsertProviderState } from "./database.ts";
 import type { BarRow, QuoteRow, StateRow } from "./database.ts";
-import { calendar, isTradingDate, localTimeToMs } from "./calendar.ts";
+import { calendar, isTradingDate, localTimeToMs, marketCloseMinute } from "./calendar.ts";
 import type { Calendar } from "./calendar.ts";
 import { planJobs, symbolMarket } from "./market.ts";
 import type { Dataset, Job } from "./market.ts";
-import { fetchDaily, fetchDelayed, fetchTOPIXPage } from "./upstream.ts";
+import { fetchDaily, fetchDelayed, fetchFavoriteDaily, fetchFavoriteDelayed, fetchTOPIXPage, validateFavoriteTicker } from "./upstream.ts";
 import type { UpstreamError } from "./upstream.ts";
 import type { Env } from "./env.ts";
+import { favoriteCatalog, favoriteJobSymbol } from "./favorites.ts";
 
 const allSymbols = ["N225", "TOPX", "GSPC", "IXIC", "SOX", "VIX", "USDJPY", "DJI", "NDX", "NYFANG"];
 type Outcome = { job: Job; attempt: number; result: string; endedS: number };
@@ -19,9 +20,15 @@ export async function runScheduled(env: Env, scheduledTime: number, upstreamFetc
   await pruneRetention(env.DB, nowS);
   const schedule = env.MARKET_SCHEDULE ?? "daily";
   const baseJobs = planJobs(planMs, schedule, env.MARKET_EXTRA_US === "true", calendar);
+  const favorites = await favoriteCatalog(env.DB);
+  const favoriteSymbols = new Set(favorites.map((favorite) => favoriteJobSymbol(favorite.ticker)));
   if (schedule === "daily" || schedule === "active") {
     baseJobs.push(...await findCatchupJobs(env, nowS, env.MARKET_EXTRA_US === "true"));
-    baseJobs.push(...await findRetryJobs(env, nowS));
+    baseJobs.push(...(await findRetryJobs(env, nowS)).filter((job) => {
+      if (job.symbol.startsWith("FAV:")) return favoriteSymbols.has(job.symbol);
+      if (env.MARKET_EXTRA_US !== "true" && ["DJI", "NDX", "NYFANG"].includes(job.symbol)) return favoriteSymbols.has(job.symbol);
+      return true;
+    }));
   }
   const jobs: Job[] = [];
   const jqPaused = env.JQUANTS_API_KEY ? await providerPaused(env, "jquants", env.JQUANTS_API_KEY, nowS) : false;
@@ -32,6 +39,7 @@ export async function runScheduled(env: Env, scheduledTime: number, upstreamFetc
       jobs.push({ ...job, provider, units: 1, pageNo: 0, retryAttempt: job.provider === provider ? (job as Job & { retryAttempt?: number }).retryAttempt : 0 } as Job);
     } else jobs.push(job);
   }
+  jobs.push(...await favoriteJobs(env, nowS, planMs, schedule, jobs, favorites));
   jobs.sort((a, b) => jobPriority(a) - jobPriority(b));
   if (!jobs.length) return { jobs: 0, sent: 0, succeeded: 0 };
 
@@ -60,8 +68,12 @@ export async function runScheduled(env: Env, scheduledTime: number, upstreamFetc
       const resultData = job.provider === "jquants"
         ? await collectTOPIX(env, slotJob, attempt, startedS, upstreamFetch, executionClock, outcomes)
         : job.dataset === "daily"
-          ? await collectDaily(env, slotJob, env.EODHD_API_TOKEN!, upstreamFetch, executionClock)
-          : await collectDelayed(slotJob, env.EODHD_API_TOKEN!, upstreamFetch, executionClock);
+          ? await (job.symbol.startsWith("FAV:")
+            ? collectFavoriteDaily(slotJob, env.EODHD_API_TOKEN!, upstreamFetch, executionClock)
+            : collectDaily(env, slotJob, env.EODHD_API_TOKEN!, upstreamFetch, executionClock))
+          : await (job.symbol.startsWith("FAV:")
+            ? collectFavoriteDelayed(slotJob, env.EODHD_API_TOKEN!, upstreamFetch, executionClock)
+            : collectDelayed(slotJob, env.EODHD_API_TOKEN!, upstreamFetch, executionClock));
       if (job.dataset === "delayed") quotes.push(resultData as QuoteRow);
       else if (resultData) bars.push(...resultData as BarRow[]);
       finishedS = Math.floor(executionClock() / 1000);
@@ -108,6 +120,71 @@ export async function runScheduled(env: Env, scheduledTime: number, upstreamFetc
   return { jobs: jobs.length, sent, succeeded };
 }
 
+const favoriteJobLimit = 8;
+
+async function favoriteJobs(env: Env, nowS: number, scheduledMs: number, schedule: string, existing: Job[], favoriteRows: Awaited<ReturnType<typeof favoriteCatalog>>): Promise<Job[]> {
+  if (!env.EODHD_API_TOKEN || env.MARKET_COLLECTION_PAUSED === "true" ||
+      (schedule !== "daily" && schedule !== "active")) return [];
+  const favoritesToCollect = favoriteRows.filter((favorite) => {
+    const symbol = favoriteJobSymbol(favorite.ticker);
+    if (symbol.startsWith("FAV:")) return true;
+    return env.MARKET_EXTRA_US !== "true" && ["DJI", "NDX", "NYFANG"].includes(symbol);
+  });
+  if (!favoritesToCollect.length) return [];
+  const symbols = favoritesToCollect.map((favorite) => favoriteJobSymbol(favorite.ticker));
+  const stateRows = await env.DB.prepare(`SELECT symbol,dataset,last_try_s FROM ingest_state
+    JOIN json_each(?) favorites ON favorites.value=ingest_state.symbol WHERE provider='eodhd'`).bind(JSON.stringify(symbols)).all<{
+        symbol: string; dataset: string; last_try_s: number;
+      }>();
+  const stateMap = new Map(stateRows.results.map((state) => [`${state.symbol}:${state.dataset}`, state]));
+  const now = new Date(Math.floor(scheduledMs / 60_000) * 60_000);
+  const nowUtc = Math.floor(now.getTime() / 1000);
+  const jpParts = zoned(now, "Asia/Tokyo"), usParts = zoned(now, "America/New_York");
+  const planned: Array<{ job: Job; lastTry: number }> = [];
+  for (const favorite of favoritesToCollect) {
+    const symbol = favoriteJobSymbol(favorite.ticker);
+    const market = favorite.market;
+    if (market === "FX") continue; // The base collector already refreshes USD/JPY.
+    const parts = market === "JP" ? jpParts : usParts;
+    const day = `${parts.year}-${String(parts.month).padStart(2, "0")}-${String(parts.day).padStart(2, "0")}`;
+    const minute = parts.hour * 60 + parts.minute;
+    const trading = isTradingDate(calendar, market, day);
+    const dailyMinute = 18 * 60 + 30;
+    const add = (dataset: "daily" | "delayed", dueMinute: number | null) => {
+      const state = stateMap.get(`${symbol}:${dataset}`);
+      const slotS = dueMinute === null ? nowUtc : nowUtc - (minute - dueMinute) * 60;
+      // Use the same slot on subsequent Cron minutes if the per-run cap deferred this job.
+      if (state && (dueMinute === null || state.last_try_s >= slotS) ||
+          existing.some((job) => job.symbol === symbol && job.dataset === dataset)) return;
+      planned.push({ job: { provider: "eodhd", dataset, symbol, slotS, units: 1 }, lastTry: state?.last_try_s ?? 0 });
+    };
+    add("daily", trading && minute >= dailyMinute ? dailyMinute : null);
+    if (schedule === "active") add("delayed", trading ? favoriteDelayedMinute(market, day, minute) : null);
+  }
+  return planned.sort((left, right) => left.lastTry - right.lastTry || left.job.symbol.localeCompare(right.job.symbol) ||
+    left.job.dataset.localeCompare(right.job.dataset)).slice(0, favoriteJobLimit).map(({ job }) => job);
+}
+
+function zoned(date: Date, timezone: string) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
+    timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).formatToParts(date).map((part) => [part.type, part.value]));
+  return { year: Number(parts.year), month: Number(parts.month), day: Number(parts.day), hour: Number(parts.hour), minute: Number(parts.minute) };
+}
+
+function favoriteDelayedMinute(market: "JP" | "US", day: string, minute: number): number | null {
+  const close = marketCloseMinute(calendar, market, day);
+  const post = market === "JP" ? 15 * 60 + 55 : close + 30;
+  if (minute >= post && minute < post + 15) return post;
+  const quarter = minute - minute % 15;
+  if (market === "JP") {
+    const morning = quarter >= 9 * 60 + 15 && quarter <= 11 * 60 + 30;
+    const afternoon = quarter >= 12 * 60 + 45 && quarter <= close;
+    return morning || afternoon ? quarter : null;
+  }
+  return quarter >= 9 * 60 + 45 && quarter <= close ? quarter : null;
+}
+
 async function recordProviderFailure(env: Env, provider: Job["provider"], key: string, error: UpstreamError, finishedS: number, attempt: number) {
   const errorCode = error.status === 401 || error.status === 403 ? "auth" : "upstream_error";
   let nextTryS: number | null = null;
@@ -135,10 +212,32 @@ async function collectDaily(env: Env, job: Job, token: string, fetcher: typeof f
   const receivedS = Math.floor(clock() / 1000);
   return eligible.map(bar => ({ symbol: job.symbol, trading_day: bar.day, close_e4: bar.closeE4, source: result.source, fetched_s: receivedS }));
 }
+async function collectFavoriteDaily(job: Job, token: string, fetcher: typeof fetch, clock: () => number): Promise<BarRow[]> {
+  const ticker = job.symbol.slice("FAV:".length);
+  const result = await fetchFavoriteDaily(ticker, job.slotS, token, 120, fetcher, clock);
+  const metadata = validateFavoriteTicker(ticker);
+  if (!metadata) throw Object.assign(new Error("invalid favorite ticker"), { transient: false });
+  const now = new Date(clock());
+  const local = zoned(now, metadata.timezone);
+  const day = `${local.year}-${String(local.month).padStart(2,"0")}-${String(local.day).padStart(2,"0")}`;
+  const minute = local.hour * 60 + local.minute;
+  const close = marketCloseMinute(calendar, metadata.market, day);
+  const omitPartialToday = isTradingDate(calendar, metadata.market, day) && minute < close;
+  const receivedS = Math.floor(clock() / 1000);
+  return result.bars.filter((bar) => !omitPartialToday || bar.day < day)
+    .map((bar) => ({ symbol: job.symbol, trading_day: bar.day, close_e4: bar.closeE4, source: "eodhd", fetched_s: receivedS }));
+}
 async function collectDelayed(job: Job, token: string, fetcher: typeof fetch, clock: () => number): Promise<QuoteRow> {
   const quote = await fetchDelayed(job, token, fetcher, clock);
   const receivedS = Math.floor(clock() / 1000);
   return { symbol: quote.symbol, trading_day: quote.tradingDay, asof_s: quote.asofS, price_e4: quote.priceE4, prev_e4: quote.previousE4, fetched_s: receivedS, source: "eodhd" };
+}
+async function collectFavoriteDelayed(job: Job, token: string, fetcher: typeof fetch, clock: () => number): Promise<QuoteRow> {
+  const ticker = job.symbol.slice("FAV:".length);
+  const quote = await fetchFavoriteDelayed(ticker, token, fetcher, clock);
+  const receivedS = Math.floor(clock() / 1000);
+  return { symbol: job.symbol, trading_day: quote.tradingDay, asof_s: quote.asofS, price_e4: quote.priceE4,
+    prev_e4: quote.previousE4, fetched_s: receivedS, source: "eodhd" };
 }
 async function collectTOPIX(env: Env, job: Job, initialAttempt: number, initialStartedS: number, fetcher: typeof fetch, clock: () => number, outcomes: Outcome[]): Promise<BarRow[] | void> {
   const count = await env.DB.prepare(`SELECT COUNT(*) AS n FROM bars WHERE symbol=?`).bind(job.symbol).first<{ n: number }>();

@@ -1,5 +1,21 @@
 # Board protocol
 
+## Device favorites
+
+The favorites routes use the same device bearer token and rolling request limit as `/v1/board`. The authenticated device owns its list.
+
+| Method and path | Operation |
+| --- | --- |
+| `GET /v1/tickers?q=AAPL` | Search the ticker catalog. Returns `{"items":[{"ticker":"AAPL.US","name":"Apple Inc."}]}` for a matching listing. |
+| `GET /v1/favorites` | Read the saved list in the same `items` format. |
+| `PUT /v1/favorites/AAPL.US` | Save a ticker returned by search. Returns the updated list. Repeating a successful add has the same effect as adding once. |
+| `GET /v1/favorites/AAPL.US` | Read `{ticker,name,quote}`. |
+| `DELETE /v1/favorites/AAPL.US` | Remove a ticker and return the updated list. |
+
+Send mutation requests without a body. The favorite `quote` uses the same price scaling, timestamps, daily series and freshness fields as a board quote, with the canonical provider ticker in `quote.id`. A newly saved ticker can return `kind: "missing"` while collection is pending. A ticker outside the requesting device's list returns 404 on a quote read.
+
+## Built-in market board
+
 Devices retrieve `GET /v1/board` with `Authorization: Bearer <token>`. The token encodes 32 random bytes using unpadded Base64URL. An optional `X-Tab5-Firmware` header contains 1–40 ASCII letters, digits, or characters from `._+-`. The endpoint accepts a GET with an empty body and no query string. A successful response is compact UTF-8 JSON with an explicit `Content-Length`, a 32,768-byte limit, and `Cache-Control: private, no-store, no-transform`. Send `Accept-Encoding: identity`. The [OpenAPI schema](../contracts/openapi.json) specifies wire types.
 
 Board data comes as a single snapshot. Symbols use the order in [the symbol configuration](../config/symbols.json). The standard board has seven symbols and the extended board has ten. `focus` refers to a symbol in the response. Market dates belong to their exchange time zones. A known transition occurs after the board's generation time. An unknown transition has a null time.

@@ -23,6 +23,8 @@ struct Point {
 };
 struct Quote {
   Symbol id = Symbol::N225;
+  bool custom = false;
+  char ticker[32]{};
   uint8_t kind = 0;     // 0 daily, 1 delayed, 2 missing
   uint8_t quality = 0;  // 0 ok, 1 stale, 2 missing
   uint8_t source = 0;   // 0 eodhd, 1 jquants, 2 fixture, 3 none
@@ -428,14 +430,27 @@ inline bool parseSession(const Json* json, int64_t generatedAt, Session& out) {
   const char* timestampText;
   return text(when, timestampText) && timestamp(timestampText, out.nextAt) && out.nextAt > generatedAt;
 }
-inline bool parseQuote(const Json& j, Quote& q, bool replay, int64_t generated) {
+inline bool parseQuote(const Json& j, Quote& q, bool replay, int64_t generated,
+                       bool allowCustom = false) {
   if (!exactKeys(j, {"id", "kind", "quality", "source", "day", "as_of", "fetched_at", "price_e4",
                      "prev_e4", "change_bp", "series"}))
     return false;
   const char* s;
   int64_t n;
-  if (!text(j.get("id"), s) || !symbol(s, q.id))
+  if (!text(j.get("id"), s))
     return false;
+  if (!symbol(s, q.id)) {
+    if (!allowCustom || !*s || std::strlen(s) >= sizeof(q.ticker))
+      return false;
+    for (const char* c = s; *c; ++c)
+      if (!( (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') ||
+             *c == '.' || *c == '-' || *c == '^' || *c == '_'))
+        return false;
+    q.custom = true;
+    std::strncpy(q.ticker, s, sizeof(q.ticker) - 1);
+  } else {
+    std::strncpy(q.ticker, s, sizeof(q.ticker) - 1);
+  }
   if (!text(j.get("kind"), s))
     return false;
   if (!std::strcmp(s, "daily"))
@@ -532,7 +547,7 @@ inline bool parseQuote(const Json& j, Quote& q, bool replay, int64_t generated) 
     return false;
   if (q.hasPrevious != q.hasChange)
     return false;
-  if (q.source == 1 && (q.id != Symbol::TOPX || q.kind != 0))
+  if (q.source == 1 && ((!q.custom && q.id != Symbol::TOPX) || q.kind != 0))
     return false;
   if (q.hasPrevious) {
     int64_t delta = (q.price - q.previous) * 10000;

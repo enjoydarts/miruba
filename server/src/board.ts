@@ -9,6 +9,7 @@ import { calendar, isTradingDate, previousTradingDay, session } from "./calendar
 import { readBoardCache } from "./database.ts";
 import type { BoardCache } from "./database.ts";
 import type { Env } from "./env.ts";
+import type { FavoriteTicker } from "./favorites.ts";
 import { changeBP } from "./market.ts";
 
 const scenes = new Map(Object.entries({ lunch, morning, partial, tokyo, us, weekend }));
@@ -136,6 +137,32 @@ export function liveBoard(cache: BoardCache, seq: number, env: Env, now: number)
       quote(id, market as Market, (histories.get(id) ?? []).sort((a, b) => a.trading_day.localeCompare(b.trading_day)),
         delayed.get(id), states.get(id) ?? [], now, env, cache.vixUnchanged ?? 0)),
   };
+}
+
+export function favoriteQuote(cache: BoardCache, favorite: FavoriteTicker, now: number, env: Env, replay = false) {
+  const builtIn = symbols.find((symbol) => symbol.eodhd === favorite.ticker);
+  if (replay) {
+    const seed = [...favorite.ticker].reduce((sum, char) => (sum * 31 + char.charCodeAt(0)) % 10_000, 7);
+    const price = (20_000 + seed * 37) * 10_000;
+    const day = utcDay(now);
+    const series = [0, 1, 2, 3, 4].map((offset) => ({
+      d: utcDay(now - (5 - offset) * dayMs), c: price - (5 - offset) * 100_000,
+    }));
+    const previous = series.at(-1)!.c;
+    return {
+      id: favorite.ticker, kind: "delayed", quality: "ok", source: "fixture", day,
+      as_of: iso(now), fetched_at: iso(now), price_e4: price, prev_e4: previous,
+      change_bp: changeBP(price, previous), series,
+    };
+  }
+
+  const symbol = builtIn?.id ?? `FAV:${favorite.ticker}`;
+  const market = favorite.market;
+  const result = quote(symbol, market, cache.bars.filter((bar) => bar.symbol === symbol)
+    .sort((a, b) => a.trading_day.localeCompare(b.trading_day)),
+  cache.quotes.find((row) => row.symbol === symbol), cache.states.filter((state) => state.symbol === symbol),
+  now, env, 0);
+  return { ...result, id: favorite.ticker };
 }
 
 export async function loadBoard(env: Env, now: number) {

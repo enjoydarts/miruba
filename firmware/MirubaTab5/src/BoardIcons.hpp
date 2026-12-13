@@ -4,7 +4,7 @@
 
 namespace miruba {
 
-enum class BoardIcon { None, Auto, Range, Refresh, Compare, Info, Pin, Unpin, Back, Wifi, Erase };
+enum class BoardIcon { None, Auto, Range, Refresh, Compare, Info, Pin, Unpin, Back, Wifi, Erase, Star, Search };
 
 // Draw a font-independent 20x20 board icon. Coordinates are the box's top-left.
 inline void drawBoardIcon(M5GFX& d, BoardIcon icon, int x, int y, uint16_t color) {
@@ -66,6 +66,15 @@ inline void drawBoardIcon(M5GFX& d, BoardIcon icon, int x, int y, uint16_t color
       line(2, 10, 7, 5); line(2, 10, 7, 15);
       line(7, 5, 18, 5); line(18, 5, 18, 15); line(18, 15, 7, 15);
       line(10, 8, 14, 12); line(14, 8, 10, 12);
+      break;
+    case BoardIcon::Star:
+      line(10, 2, 12, 8); line(12, 8, 18, 8); line(18, 8, 13, 12);
+      line(13, 12, 15, 18); line(15, 18, 10, 14); line(10, 14, 5, 18);
+      line(5, 18, 7, 12); line(7, 12, 2, 8); line(2, 8, 8, 8);
+      line(8, 8, 10, 2);
+      break;
+    case BoardIcon::Search:
+      circle(8, 8, 5); line(12, 12, 18, 18);
       break;
   }
 }

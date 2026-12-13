@@ -2,7 +2,7 @@ import { isTradingDate, marketCloseMinute } from "./calendar.ts";
 import type { Calendar } from "./calendar.ts";
 
 export type Provider = "eodhd" | "jquants";
-export type Dataset = "daily" | "delayed";
+export type Dataset = "daily" | "delayed" | "search";
 export interface Job { provider: Provider; dataset: Dataset; symbol: string; slotS: number; units: number; pageNo?: number }
 
 const usBase = ["GSPC", "IXIC", "SOX", "VIX"];

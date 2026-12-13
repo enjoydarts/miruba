@@ -19,6 +19,7 @@
 #include "BoardIcons.hpp"
 #include "ConfigStore.hpp"
 #include "WifiSettings.hpp"
+#include "Favorites.hpp"
 #include "generated/Board.hpp"
 #include "generated/Layout.hpp"
 #if MIRUBA_HAS_KEYBOARD
@@ -48,14 +49,38 @@ struct NetworkMessage {
   uint32_t configGeneration = 0;
   uint32_t retryAfter = 0;
   tab5::Board board{};
+  bool hasFavorites = false;
+  bool favoriteRequestResult = false;
+  uint8_t favoriteResultType = 0;
+  FavoritesData favorites{};
+  bool hasFavoriteQuote = false;
+  tab5::Quote favoriteQuote{};
+  char favoriteName[64]{};
   char status[32]{};
 };
 
 class App {
   enum class WifiWork { Idle, ScanRequested, ScanReady, ScanFailed, JoinRequested, Joined, JoinFailed, Restore };
+  enum class FavoriteWork : uint8_t { None, List, Search, Add, Remove, Quote };
+  enum class FavoritePage : uint8_t { Closed, List, Search, Results, Detail };
 
   tab5::Selection selection_;
   tab5::Board board_;
+  FavoritesData favorites_{};
+  FavoritesData tickerResults_{};
+  tab5::Quote favoriteQuote_{};
+  FavoritePage favoritePage_ = FavoritePage::Closed;
+  FavoriteWork favoriteWork_ = FavoriteWork::None;
+  std::atomic<FavoriteWork> favoriteWorkRequested_{FavoriteWork::None};
+  std::atomic<bool> favoriteViewingRequested_{false};
+  char favoriteTicker_[32]{};
+  char favoriteName_[64]{};
+  char favoriteQuery_[24]{};
+  char favoriteRequestQuery_[24]{};
+  char favoritePrice_[40]{};
+  uint8_t favoriteIndex_ = 0;
+  uint8_t tickerResultsPage_ = 0;
+  bool favoriteViewing_ = false;
   M5Canvas clockLayer_{&M5.Display};
   ConfigStore configStore_;
   DeviceConfig config_{};
@@ -249,6 +274,20 @@ class App {
     new (&board_) tab5::Board{};
     selection_.reset();
     page_ = 0;
+    if (configMutex_)
+      xSemaphoreTake(configMutex_, portMAX_DELAY);
+    favorites_ = FavoritesData{};
+    tickerResults_ = FavoritesData{};
+    favoriteQuote_ = tab5::Quote{};
+    favoriteViewing_ = false;
+    favoriteViewingRequested_ = false;
+    favoritePage_ = FavoritePage::Closed;
+    favoriteWork_ = FavoriteWork::None;
+    favoriteWorkRequested_ = FavoriteWork::None;
+    favoriteTicker_[0] = favoriteName_[0] = favoriteQuery_[0] = 0;
+    favoriteRequestQuery_[0] = 0;
+    if (configMutex_)
+      xSemaphoreGive(configMutex_);
   }
   void publishConfig(const DeviceConfig& next, bool wifiOnly = false) {
     if (configMutex_)
@@ -400,6 +439,8 @@ class App {
     drawFitted(info, 908, 52, 326);
   }
   const tab5::Quote* currentQuote() const {
+    if (favoriteViewing_)
+      return &favoriteQuote_;
     int i = board_.quoteIndex(selection_.current());
     return i < 0 ? nullptr : &board_.quotes[i];
   }
@@ -410,16 +451,21 @@ class App {
     d.setTextColor(white, panel);
     d.setFont(&fonts::lgfxJapanGothic_40);
     const auto symbol = selection_.current();
-    const int nameWidth = drawFitted(displayName(symbol), 52, 107, 355);
+    const char* title = favoriteViewing_ ? favoriteName_ : displayName(symbol);
+    const char* code = favoriteViewing_ ? favoriteTicker_ : ticker(symbol);
+    const int nameWidth = drawFitted(title, 52, 107, 355);
     const int tickerX = std::max(240, 52 + nameWidth + 16);
     d.setFont(&fonts::lgfxJapanGothic_20);
     d.setTextColor(muted, panel);
-    drawFitted(ticker(symbol), tickerX, 124, 526 - tickerX);
+    drawFitted(code, tickerX, 124, 526 - tickerX);
 
-    const bool pinned = selection_.mode() == tab5::Mode::Pin;
+    const bool pinned = !favoriteViewing_ && selection_.mode() == tab5::Mode::Pin;
     const uint16_t pinColor = pinned ? amber : control;
-    drawBoardButton(tab5::pin, pinned ? "固定解除" : "固定",
-                    pinned ? BoardIcon::Unpin : BoardIcon::Pin, pinColor, pinned ? bg : white);
+    if (favoriteViewing_)
+      M5.Display.fillRoundRect(tab5::pin.x, tab5::pin.y, tab5::pin.w, tab5::pin.h, 12, panel);
+    else
+      drawBoardButton(tab5::pin, pinned ? "固定解除" : "固定",
+                      pinned ? BoardIcon::Unpin : BoardIcon::Pin, pinColor, pinned ? bg : white);
 
     const auto* q = currentQuote();
     char value[40];
@@ -573,6 +619,91 @@ class App {
     }
   }
 
+  void drawFavoritesPage() {
+    auto& d = M5.Display;
+    d.fillRect(24, 96, 1232, 520, bg);
+    d.setTextDatum(lgfx::textdatum_t::top_left);
+    d.setFont(&fonts::lgfxJapanGothic_32);
+    d.setTextColor(white, bg);
+    d.drawString(favoritePage_ == FavoritePage::Search ? "銘柄を検索" :
+                 favoritePage_ == FavoritePage::Results ? "検索結果" :
+                 favoritePage_ == FavoritePage::Detail ? "お気に入り" : "お気に入り", 40, 104);
+    if (favoriteWork_ != FavoriteWork::None) {
+      d.setFont(&fonts::lgfxJapanGothic_20);
+      d.setTextColor(muted, bg);
+      d.drawString("取得中...", 360, 116);
+    }
+    if (favoritePage_ == FavoritePage::Search) {
+      d.fillRoundRect(40, 158, 900, 64, 10, panel);
+      d.setFont(&fonts::lgfxJapanGothic_28);
+      d.setTextColor(white, panel);
+      d.drawString(favoriteQuery_[0] ? favoriteQuery_ : "ティッカーを入力", 58, 172);
+      static const char* keys[] = {"1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM.-_"};
+      for (int row = 0; row < 4; ++row) {
+        const int count = std::strlen(keys[row]);
+        const int width = 76;
+        const int left = (1280 - count * width) / 2;
+        for (int col = 0; col < count; ++col) {
+          const int x = left + col * width;
+          const int y = 246 + row * 66;
+          d.fillRoundRect(x, y, width - 8, 56, 8, control);
+          d.setTextDatum(lgfx::textdatum_t::middle_center);
+          d.setFont(&fonts::lgfxJapanGothic_24);
+          d.setTextColor(white, control);
+          d.drawString(String(keys[row][col]).c_str(), x + (width - 8) / 2, y + 28);
+        }
+      }
+      drawBoardButton({940,158,286,64}, "検索", BoardIcon::None, selectedControl, bg);
+      drawBoardButton({940,560,132,56}, "消去", BoardIcon::Erase, control, white);
+      drawBoardButton({1080,560,146,56}, "戻る", BoardIcon::Back, control, white);
+      drawBoardButton({400,510,480,40}, "空白", BoardIcon::None, control, white);
+      drawBoardButton({900,510,100,40}, "⌫", BoardIcon::Erase, control, white);
+    } else {
+      const auto& data = favoritePage_ == FavoritePage::Results ? tickerResults_ : favorites_;
+      {
+        const uint8_t first = favoritePage_ == FavoritePage::Results ? tickerResultsPage_ * 8 : 0;
+        const uint8_t shown = std::min<uint8_t>(8, data.count > first ? data.count - first : 0);
+        for (uint8_t row = 0; row < shown; ++row) {
+          const uint8_t i = first + row;
+          const int y = 150 + int(row) * 48;
+          d.fillRoundRect(40, y, 1186, 42, 8, panel);
+          d.setTextDatum(lgfx::textdatum_t::top_left);
+          d.setFont(&fonts::lgfxJapanGothic_20);
+          d.setTextColor(white, panel);
+          drawFitted(data.items[i].ticker, 58, y + 8, 210);
+          drawFitted(data.items[i].name, 285, y + 8, 740);
+          if (favoritePage_ == FavoritePage::Results)
+            drawBoardButton({1060,static_cast<int16_t>(y + 1),150,40}, "追加", BoardIcon::Star, control, white);
+        }
+        if (!data.count) {
+          d.setTextColor(muted, bg);
+          d.drawString(favoriteWork_ != FavoriteWork::None ? "検索中..." :
+                       favoritePage_ == FavoritePage::Results ? "一致する銘柄がありません" :
+                       "登録した銘柄はありません", 48, 180);
+        }
+        drawBoardButton({40,560,208,64}, "銘柄検索", BoardIcon::Search, selectedControl, bg);
+        if (favoritePage_ == FavoritePage::Results && data.count > 8)
+          drawBoardButton({264,560,240,64}, tickerResultsPage_ == 0 ? "次へ" : "前へ",
+                          BoardIcon::Compare, control, white);
+        drawBoardButton({1040,560,216,64}, "戻る", BoardIcon::Back, control, white);
+      }
+    }
+  }
+
+  void drawFavoriteDetailControls() {
+    drawBoardButton(tab5::automatic, "一覧へ", BoardIcon::Back, control, white);
+    drawBoardButton(tab5::period5, "5日", BoardIcon::Range, period_ == 5 ? selectedControl : control,
+                    period_ == 5 ? bg : white);
+    drawBoardButton(tab5::period20, "20日", BoardIcon::Range, period_ == 20 ? selectedControl : control,
+                    period_ == 20 ? bg : white);
+    drawBoardButton(tab5::period60, "60日", BoardIcon::Range, period_ == 60 ? selectedControl : control,
+                    period_ == 60 ? bg : white);
+    drawBoardButton(tab5::refresh, "再取得", BoardIcon::Refresh, control, white);
+    drawBoardButton(tab5::pages, "お気に入り", BoardIcon::Star, control, white);
+    drawBoardButton(tab5::favorites, "削除", BoardIcon::Erase, control, white);
+    drawBoardButton(tab5::diagnostic, "端末情報", BoardIcon::Info, control, white);
+  }
+
   void drawBoardButton(tab5::Rect rect, const char* label, BoardIcon icon, uint16_t fill,
                        uint16_t ink) {
     auto& d = M5.Display;
@@ -614,6 +745,7 @@ class App {
     char pageLabel[26];
     snprintf(pageLabel, sizeof(pageLabel), "比較  %d / %d", page_ + 1, std::max(1, rows.pageCount()));
     drawBoardButton(tab5::pages, pageLabel, BoardIcon::Compare, control, white);
+    drawBoardButton(tab5::favorites, "お気に入り", BoardIcon::Star, control, white);
     drawBoardButton(tab5::diagnostic, "端末情報", BoardIcon::Info, control, white);
   }
   void drawSetup() {
@@ -705,10 +837,10 @@ class App {
     snprintf(line, sizeof(line), "Focus %s", name(selection_.current()));
     d.drawString(line, 32, 210);
     d.drawString("パスワードと端末トークンは画面・ログに表示しません。", 32, 290);
-    d.drawRoundRect(1000, 640, 256, 64, 9, muted);
+    d.drawRoundRect(tab5::diagnostic.x, tab5::diagnostic.y, tab5::diagnostic.w, tab5::diagnostic.h, 9, muted);
     d.setTextColor(white, bg);
     d.drawString("戻る", 1080, 658);
-    d.drawRoundRect(560, 640, 168, 64, 9, muted);
+    d.drawRoundRect(tab5::refresh.x, tab5::refresh.y, tab5::refresh.w, tab5::refresh.h, 9, muted);
     d.drawString(clearPending_ ? "5秒長押しで消去" : "USB設定", 585, 658);
     if (configured_ && networkTask_ && !clearPending_) {
       const auto entry = WifiSettings::Entry;
@@ -727,6 +859,18 @@ class App {
     }
     if (diagnostic_) {
       drawDiagnostic();
+      return;
+    }
+    if (favoritePage_ == FavoritePage::Detail) {
+      drawHeader();
+      drawMain();
+      drawRows();
+      drawFavoriteDetailControls();
+      return;
+    }
+    if (favoritePage_ != FavoritePage::Closed) {
+      drawHeader();
+      drawFavoritesPage();
       return;
     }
     drawHeader();
@@ -931,8 +1075,27 @@ class App {
       return;
     strlcpy(next->status, state, sizeof(next->status));
     NetworkMessage* previous = nullptr;
-    if (xQueueReceive(queue, &previous, 0) == pdTRUE)
+    if (xQueueReceive(queue, &previous, 0) == pdTRUE) {
+      if (previous) {
+        if (!next->hasFavorites && previous->hasFavorites) {
+          next->hasFavorites = true;
+          next->favoriteResultType = previous->favoriteResultType;
+          next->favorites = previous->favorites;
+          next->favoriteRequestResult = previous->favoriteRequestResult;
+        }
+        if (!next->hasFavoriteQuote && previous->hasFavoriteQuote) {
+          next->hasFavoriteQuote = true;
+          next->favoriteQuote = previous->favoriteQuote;
+          std::memcpy(next->favoriteName, previous->favoriteName, sizeof(next->favoriteName));
+          next->favoriteRequestResult = previous->favoriteRequestResult;
+        }
+        if (!next->hasBoard && previous->hasBoard) {
+          next->hasBoard = true;
+          next->board = previous->board;
+        }
+      }
       delete previous;
+    }
     if (xQueueSend(queue, &next, 0) != pdTRUE)
       delete next;
   }
@@ -949,13 +1112,164 @@ class App {
     return static_cast<uint32_t>(std::max<int64_t>(5, wait));
   }
 
+  void appendFavoriteCharacter(char value) {
+    const size_t used = std::strlen(favoriteQuery_);
+    if (used + 1 < sizeof(favoriteQuery_)) {
+      favoriteQuery_[used] = value;
+      favoriteQuery_[used + 1] = 0;
+    }
+  }
+
+  void searchFavoriteTickers() {
+    if (!favoriteQuery_[0]) return;
+    favoritePage_ = FavoritePage::Results;
+    requestFavoriteWork(FavoriteWork::Search);
+    redraw();
+  }
+
+  void favoriteKeyboardAction(uint8_t key, uint32_t modifier) {
+    if (favoritePage_ == FavoritePage::Search) {
+      if (key == 0x28) {
+        searchFavoriteTickers();
+        return;
+      }
+      if (key == 0x29) {
+        favoritePage_ = FavoritePage::List;
+        redraw();
+        return;
+      }
+      if (key == 0x2a) {
+        const size_t used = std::strlen(favoriteQuery_);
+        if (used) favoriteQuery_[used - 1] = 0;
+        redraw();
+        return;
+      }
+      char value = 0;
+      if (key >= 0x04 && key <= 0x1d)
+        value = char((modifier ? 'A' : 'a') + key - 0x04);
+      else if (key >= 0x1e && key <= 0x26)
+        value = char('1' + key - 0x1e);
+      else if (key == 0x27)
+        value = '0';
+      else if (key == 0x2c)
+        value = ' ';
+      else if (key == 0x2d)
+        value = modifier ? '_' : '-';
+      else if (key == 0x37)
+        value = '.';
+      if (value) {
+        appendFavoriteCharacter(value);
+        redraw();
+      }
+      return;
+    }
+    if (favoritePage_ == FavoritePage::Detail && key == 0x29) {
+      favoriteViewing_ = false;
+      favoritePage_ = FavoritePage::List;
+      redraw();
+    }
+  }
+
+  void handleFavoritesTap(int x, int y) {
+    if (favoritePage_ == FavoritePage::Search) {
+      if (y >= 246 && y < 510) {
+        static const char* keys[] = {"1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM.-_"};
+        const int row = (y - 246) / 66;
+        const int count = std::strlen(keys[row]);
+        const int left = (1280 - count * 76) / 2;
+        const int column = (x - left) / 76;
+        if (x >= left && column >= 0 && column < count) {
+          appendFavoriteCharacter(keys[row][column]);
+          redraw();
+          return;
+        }
+      }
+      if (tab5::Rect{940,158,286,64}.has(x,y))
+        searchFavoriteTickers();
+      else if (tab5::Rect{940,560,132,56}.has(x,y)) {
+        favoriteQuery_[0] = 0;
+        redraw();
+      } else if (tab5::Rect{1080,560,146,56}.has(x,y)) {
+        favoritePage_ = FavoritePage::List;
+        redraw();
+      } else if (tab5::Rect{400,510,480,40}.has(x,y)) {
+        appendFavoriteCharacter(' ');
+        redraw();
+      } else if (tab5::Rect{900,510,100,40}.has(x,y)) {
+        const size_t used = std::strlen(favoriteQuery_);
+        if (used) favoriteQuery_[used - 1] = 0;
+        redraw();
+      }
+      return;
+    }
+    if (favoritePage_ == FavoritePage::Detail) {
+      const auto target = tab5::hit(x,y);
+      switch (target.hit) {
+        case tab5::Hit::Auto:
+          favoritePage_ = FavoritePage::List;
+          favoriteViewing_ = false;
+          favoriteViewingRequested_ = false;
+          break;
+        case tab5::Hit::Pin:
+          requestFavoriteWork(FavoriteWork::Remove, favoriteTicker_);
+          break;
+        case tab5::Hit::D5: period_ = 5; break;
+        case tab5::Hit::D20: period_ = 20; break;
+        case tab5::Hit::D60: period_ = 60; break;
+        case tab5::Hit::Refresh: requestFavoriteWork(FavoriteWork::Quote, favoriteTicker_); break;
+        case tab5::Hit::Page:
+          favoritePage_ = FavoritePage::List;
+          favoriteViewing_ = false;
+          favoriteViewingRequested_ = false;
+          break;
+        case tab5::Hit::Favorites:
+          requestFavoriteWork(FavoriteWork::Remove, favoriteTicker_);
+          break;
+        case tab5::Hit::Diagnostic: diagnostic_ = true; break;
+        default: break;
+      }
+      redraw();
+      return;
+    }
+    if (tab5::Rect{40,560,208,64}.has(x,y)) {
+      favoritePage_ = FavoritePage::Search;
+      favoriteQuery_[0] = 0;
+      redraw();
+    } else if (tab5::Rect{1040,560,216,64}.has(x,y)) {
+      favoritePage_ = FavoritePage::Closed;
+      redraw();
+    } else if (favoritePage_ == FavoritePage::Results &&
+               tab5::Rect{264,560,240,64}.has(x,y)) {
+      tickerResultsPage_ = tickerResultsPage_ == 0 ? 1 : 0;
+      redraw();
+    } else if (y >= 150 && y < 534) {
+      const int row = (y - 150) / 48;
+      const auto& items = favoritePage_ == FavoritePage::Results ? tickerResults_ : favorites_;
+      const int index = favoritePage_ == FavoritePage::Results ? int(tickerResultsPage_) * 8 + row : row;
+      if (row >= 0 && row < 8 && index < items.count) {
+        const auto& item = items.items[index];
+        if (favoritePage_ == FavoritePage::Results) {
+          if (tab5::Rect{1060,static_cast<int16_t>(150 + row * 48),150,42}.has(x,y)) {
+            requestFavoriteWork(FavoriteWork::Add, item.ticker);
+          }
+        } else {
+          favoriteIndex_ = static_cast<uint8_t>(index);
+          requestFavoriteWork(FavoriteWork::Quote, item.ticker);
+          copyUtf8(favoriteName_, sizeof(favoriteName_), item.name);
+        }
+        redraw();
+      }
+    }
+  }
+
   void requestRefresh(uint32_t now) {
     if (rateLimitUntil_ && static_cast<int32_t>(now - rateLimitUntil_) < 0)
       return;
     if (lastManualRefresh_ && now - lastManualRefresh_ < 10000)
       return;
     lastManualRefresh_ = now;
-    refreshRequested_ = true;
+    if (favoriteViewing_) requestFavoriteWork(FavoriteWork::Quote, favoriteTicker_);
+    else refreshRequested_ = true;
   }
 
   void scanWifi() {
@@ -1025,6 +1339,108 @@ class App {
       vTaskDelay(pdMS_TO_TICKS(100));
   }
 
+  void requestFavoriteWork(FavoriteWork work, const char* tickerValue = nullptr) {
+    if (configMutex_)
+      xSemaphoreTake(configMutex_, portMAX_DELAY);
+    if (tickerValue)
+      strlcpy(favoriteTicker_, tickerValue, sizeof(favoriteTicker_));
+    if (work == FavoriteWork::Search)
+      strlcpy(favoriteRequestQuery_, favoriteQuery_, sizeof(favoriteRequestQuery_));
+    if (configMutex_)
+      xSemaphoreGive(configMutex_);
+    favoriteWork_ = work;
+    favoriteWorkRequested_ = work;
+    refreshRequested_ = true;
+  }
+
+  void performFavoriteWork(const DeviceConfig& config, NetworkMessage& message,
+                           uint8_t* response, uint32_t generation, bool replay,
+                           uint32_t& doNotSendBefore) {
+    const FavoriteWork work = favoriteWorkRequested_.exchange(FavoriteWork::None);
+    if (work == FavoriteWork::None)
+      return;
+    char tickerValue[32]{};
+    char query[24]{};
+    if (configMutex_)
+      xSemaphoreTake(configMutex_, portMAX_DELAY);
+    strlcpy(tickerValue, favoriteTicker_, sizeof(tickerValue));
+    strlcpy(query, favoriteRequestQuery_, sizeof(query));
+    if (configMutex_)
+      xSemaphoreGive(configMutex_);
+
+    char path[128]{};
+    esp_http_client_method_t method = HTTP_METHOD_GET;
+    switch (work) {
+      case FavoriteWork::List:
+        strlcpy(path, "/v1/favorites", sizeof(path));
+        break;
+      case FavoriteWork::Search: {
+        size_t at = strlcpy(path, "/v1/tickers?q=", sizeof(path));
+        for (const char* c = query; *c && at + 4 < sizeof(path); ++c) {
+          const unsigned char ch = static_cast<unsigned char>(*c);
+          if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+              (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '^' || ch == '_')
+            path[at++] = char(ch);
+          else {
+            snprintf(path + at, sizeof(path) - at, "%%%02X", ch);
+            at += 3;
+          }
+        }
+        break;
+      }
+      case FavoriteWork::Add:
+        snprintf(path, sizeof(path), "/v1/favorites/%s", tickerValue);
+        method = HTTP_METHOD_PUT;
+        break;
+      case FavoriteWork::Remove:
+        snprintf(path, sizeof(path), "/v1/favorites/%s", tickerValue);
+        method = HTTP_METHOD_DELETE;
+        break;
+      case FavoriteWork::Quote:
+        snprintf(path, sizeof(path), "/v1/favorites/%s", tickerValue);
+        break;
+      default:
+        return;
+    }
+    auto result = fetchApi(config, path, method, response, 32768);
+    message.configGeneration = generation;
+    message.hasFavorites = false;
+    message.hasFavoriteQuote = false;
+    message.retryAfter = 0;
+    message.favoriteResultType = static_cast<uint8_t>(work);
+    message.favoriteRequestResult = true;
+    if (result.error != FetchError::None || result.status != 200) {
+      if (result.status == 429) {
+        message.retryAfter = result.retryAfter > 0 && result.retryAfter <= 900
+                                 ? result.retryAfter : 900;
+        doNotSendBefore = millis() + message.retryAfter * 1000u;
+      }
+      strlcpy(message.status, result.status == 404 ? "TICKER NOT FOUND" :
+              result.status == 429 ? "RATE LIMITED" : "FAVORITES ERROR", sizeof(message.status));
+      report(message, message.status, networkQueue_);
+      message.favoriteRequestResult = false;
+      return;
+    }
+    const char* json = reinterpret_cast<const char*>(response);
+    bool valid = false;
+    if (work == FavoriteWork::List || work == FavoriteWork::Search ||
+        work == FavoriteWork::Add || work == FavoriteWork::Remove) {
+      valid = parseFavorites(json, result.length, message.favorites);
+      message.hasFavorites = valid;
+    } else {
+      time_t now = 0;
+      time(&now);
+      valid = parseFavoriteQuote(json, result.length, tickerValue, replay, now,
+                                 message.favoriteName, sizeof(message.favoriteName),
+                                 message.favoriteQuote);
+      message.hasFavoriteQuote = valid;
+    }
+    report(message, valid ? "ONLINE" : "BAD FAVORITES", networkQueue_);
+    message.hasFavorites = false;
+    message.hasFavoriteQuote = false;
+    message.favoriteRequestResult = false;
+  }
+
   void networkLoop() {
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
@@ -1036,6 +1452,7 @@ class App {
     bool authPaused = false;
     uint32_t doNotSendBefore = 0;
     uint32_t lastRequestStarted = 0;
+    bool replayMode = false;
     static NetworkMessage message;
     DeviceConfig deviceConfig{};
     uint8_t* response =
@@ -1130,6 +1547,11 @@ class App {
         continue;
       }
       lastRequestStarted = millis();
+      if (favoriteWorkRequested_.load() != FavoriteWork::None) {
+        performFavoriteWork(deviceConfig, message, response, generation, replayMode, doNotSendBefore);
+        refreshRequested_ = false;
+        continue;
+      }
       FetchResult fetch = fetchBoard(deviceConfig, response, 32768);
       bool fetchOkay = false;
       bool forceRateWait = false;
@@ -1159,6 +1581,7 @@ class App {
         report(message, "API ERROR", networkQueue_);
       else if (tab5::decodeBoardInto(reinterpret_cast<const char*>(response), fetch.length,
                                      message.board)) {
+        replayMode = message.board.replay;
         message.hasBoard = true;
         report(message, "ONLINE", networkQueue_);
         message.hasBoard = false;
@@ -1176,11 +1599,15 @@ class App {
       const uint32_t seconds = fetchOkay ? nextPollSeconds(message.board, time(nullptr)) : waitSeconds;
       for (uint32_t passed = 0;
            passed < seconds * 10 && WiFi.status() == WL_CONNECTED && !refreshRequested_.load() &&
-           wifiWork_ == WifiWork::Idle;
+           wifiWork_ == WifiWork::Idle && favoriteWorkRequested_.load() == FavoriteWork::None;
            ++passed) {
         vTaskDelay(pdMS_TO_TICKS(100));
       }
       refreshRequested_ = false;
+      if (favoriteViewingRequested_ && favoriteWorkRequested_ == FavoriteWork::None) {
+        favoriteWorkRequested_ = FavoriteWork::Quote;
+        refreshRequested_ = true;
+      }
     }
     heap_caps_free(response);
   }
@@ -1347,13 +1774,17 @@ class App {
       }
       return;
     }
+    if (favoritePage_ != FavoritePage::Closed) {
+      handleFavoritesTap(x, y);
+      return;
+    }
     if (diagnostic_) {
-      if (tab5::Rect{1000, 640, 256, 64}.has(x, y)) {
+      if (tab5::diagnostic.has(x, y)) {
         diagnostic_ = false;
         redraw();
         return;
       }
-      if (tab5::Rect{560, 640, 168, 64}.has(x, y)) {
+      if (tab5::refresh.has(x, y)) {
         usbWindow_ = true;
         usbUntil_ = now + 60000;
         nonce_[0] = 0;
@@ -1393,7 +1824,16 @@ class App {
         period_ = 60;
         break;
       case tab5::Hit::Refresh:
-        requestRefresh(now);
+        if (favoriteViewing_)
+          requestFavoriteWork(FavoriteWork::Quote, favoriteTicker_);
+        else
+          requestRefresh(now);
+        break;
+      case tab5::Hit::Favorites:
+        favoritePage_ = FavoritePage::List;
+        favoriteViewing_ = false;
+        favoriteViewingRequested_ = false;
+        requestFavoriteWork(FavoriteWork::List);
         break;
       case tab5::Hit::Page:
         if (tab5::visibleRows(selection_.current(), board_.extraUS).pageCount() > 1)
@@ -1479,6 +1919,12 @@ class App {
       case 0x15:
         requestRefresh(now);
         break;
+      case 0x09:
+        favoritePage_ = FavoritePage::List;
+        favoriteViewing_ = false;
+        favoriteViewingRequested_ = false;
+        requestFavoriteWork(FavoriteWork::List);
+        break;
       case 0x0c:
         diagnostic_ = !diagnostic_;
         break;
@@ -1555,10 +2001,14 @@ class App {
         keyboard_.discard();
         if (event.type == m5::unit::tab5_keyboard::EventType::Hid && event.hid.keycode) {
           ++keyboardEvents_;
-          if (wifiSettings_.page != WifiSettings::Page::Closed)
+          if (wifiSettings_.page != WifiSettings::Page::Closed) {
             handleWifiInput(wifiSettings_.keyEvent(event.hid.keycode, event.modifier));
-          else if (configured_)
-            keyboardAction(event.hid.keycode, now);
+          } else if (configured_) {
+            if (favoritePage_ != FavoritePage::Closed)
+              favoriteKeyboardAction(event.hid.keycode, event.modifier);
+            else
+              keyboardAction(event.hid.keycode, now);
+          }
         }
       }
     }
@@ -1591,7 +2041,7 @@ class App {
         touchExtra_ = board_.extraUS;
         touchWasDown_ = true;
         clearHolding_ =
-            clearPending_ && diagnostic_ && tab5::Rect{560, 640, 168, 64}.has(touchX_, touchY_);
+            clearPending_ && diagnostic_ && tab5::refresh.has(touchX_, touchY_);
         if (clearHolding_)
           clearHoldStarted_ = now;
         if (touchWifiPage_ != WifiSettings::Page::Closed)
@@ -1607,7 +2057,7 @@ class App {
                               endTarget.index == touchTarget_.index && samePosition;
       if (clearHolding_) {
         if (clearPending_ && diagnostic_ && sameTarget &&
-            tab5::Rect{560, 640, 168, 64}.has(detail.x, detail.y) && now - clearHoldStarted_ >= 5000)
+            tab5::refresh.has(detail.x, detail.y) && now - clearHoldStarted_ >= 5000)
           finishClear();
         clearHolding_ = false;
       } else if (detail.wasReleased() && now - lastTouch_ <= 700 &&
@@ -1645,6 +2095,48 @@ class App {
               repaint = true;
             }
           }
+          const auto favoriteResult = static_cast<FavoriteWork>(message->favoriteResultType);
+          const bool favoritesRequestStillVisible =
+              (favoriteResult == FavoriteWork::List && favoritePage_ == FavoritePage::List) ||
+              ((favoriteResult == FavoriteWork::Add || favoriteResult == FavoriteWork::Search) &&
+               favoritePage_ == FavoritePage::Results) ||
+              (favoriteResult == FavoriteWork::Remove && favoritePage_ == FavoritePage::Detail);
+          if (message->hasFavorites && favoritesRequestStillVisible) {
+            if (message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::List) ||
+                message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::Add) ||
+                message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::Remove))
+              favorites_ = message->favorites;
+            else
+              tickerResults_ = message->favorites;
+            favoriteWork_ = FavoriteWork::None;
+            if (message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::List) ||
+                message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::Add) ||
+                message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::Remove)) {
+              favoritePage_ = FavoritePage::List;
+              if (message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::Remove)) {
+                favoriteViewing_ = false;
+                favoriteViewingRequested_ = false;
+              }
+            } else {
+              favoritePage_ = FavoritePage::Results;
+              tickerResultsPage_ = 0;
+            }
+            repaint = true;
+          }
+          if (message->hasFavoriteQuote &&
+              (favoritePage_ == FavoritePage::List || favoritePage_ == FavoritePage::Detail)) {
+            favoriteQuote_ = message->favoriteQuote;
+            copyUtf8(favoriteName_, sizeof(favoriteName_), message->favoriteName);
+            favoriteViewing_ = true;
+            favoriteViewingRequested_ = true;
+            favoritePage_ = FavoritePage::Detail;
+            favoriteWork_ = FavoriteWork::None;
+            repaint = true;
+          }
+          if (message->favoriteRequestResult) {
+            favoriteWork_ = FavoriteWork::None;
+            repaint = true;
+          }
         }
         delete message;
         if (repaint && wifiSettings_.page == WifiSettings::Page::Closed)
@@ -1668,7 +2160,7 @@ class App {
         drawDiagnosticUptime();
       else {
         drawClock();
-        if (selection_.mode() == tab5::Mode::Peek)
+        if (selection_.mode() == tab5::Mode::Peek && favoritePage_ == FavoritePage::Closed)
           drawAutomaticControl();
       }
     }
