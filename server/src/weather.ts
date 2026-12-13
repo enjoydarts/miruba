@@ -1,5 +1,5 @@
 import type { Env } from "./env.ts";
-import { jmaAreaForCodes, resolveJmaArea } from "./weather-location.ts";
+import { jmaAreaForCodes, resolveHeartRailsLocality, resolveJmaArea } from "./weather-location.ts";
 
 const openMeteoUrl = "https://api.open-meteo.com/v1/forecast";
 const jmaUrl = "https://www.jma.go.jp/bosai/forecast/data/forecast/";
@@ -29,7 +29,7 @@ export async function getWeather(requestUrl: string, env: Env, deviceId: string,
   if (env.MARKET_MODE !== "live") return replayWeather();
   if (!env.WEATHER_DEVICE_ID || deviceId !== env.WEATHER_DEVICE_ID) return unavailable();
 
-  const cacheKey = new Request(new URL(`/__internal/weather/v2/${encodeURIComponent(deviceId)}`, requestUrl));
+  const cacheKey = new Request(new URL(`/__internal/weather/v3/${encodeURIComponent(deviceId)}`, requestUrl));
   const cache = typeof caches === "undefined" ? undefined : caches.default;
   if (cache) {
     try {
@@ -51,15 +51,17 @@ export async function getWeather(requestUrl: string, env: Env, deviceId: string,
 
   const inJapan = location.latitude >= 24 && location.latitude <= 46 &&
     location.longitude >= 122 && location.longitude <= 154;
-  const area = inJapan ? await resolveConfiguredArea(location.label, env, fetcher) : null;
-  const [point, jma] = await Promise.all([
+  const [point, locality] = await Promise.all([
     readOpenMeteo(location, fetcher),
-    area ? readJma(area.officeCode, area.forecastAreaCode, fetcher) : Promise.resolve(null),
+    inJapan ? resolveHeartRailsLocality(location.latitude, location.longitude, fetcher) : null,
   ]);
+  const heartRailsLabel = locality ? `${locality.prefecture} ${locality.city}` : null;
+  const area = inJapan ? await resolveConfiguredArea(locality?.city ?? location.label, env, fetcher, locality?.prefecture) : null;
+  const jma = area ? await readJma(area.officeCode, area.forecastAreaCode, fetcher) : null;
   const result: WeatherResult = {
     version: 1,
     status: point && jma ? "ok" : point || jma ? "partial" : "unavailable",
-    location: { label: area?.locality ?? null, observed_at: isoSeconds(location.observedAt) },
+    location: { label: heartRailsLabel ?? area?.locality ?? null, observed_at: isoSeconds(location.observedAt) },
     current: point?.current ?? null,
     hourly: point?.hourly ?? [],
     daily: point?.daily ?? [],
@@ -130,12 +132,12 @@ async function readLocation(origin: URL, token: string, fetcher: typeof fetch): 
   }
 }
 
-async function resolveConfiguredArea(label: string | null, env: Env, fetcher: typeof fetch) {
+async function resolveConfiguredArea(label: string | null, env: Env, fetcher: typeof fetch, prefecture?: string) {
   if (env.JMA_OFFICE_CODE || env.JMA_AREA_CODE) {
     if (!env.JMA_OFFICE_CODE || !env.JMA_AREA_CODE) return null;
     return jmaAreaForCodes(env.JMA_OFFICE_CODE, env.JMA_AREA_CODE, fetcher);
   }
-  return resolveJmaArea(label, fetcher);
+  return resolveJmaArea(label, fetcher, prefecture);
 }
 
 async function readOpenMeteo(location: WeatherLocation, fetcher: typeof fetch) {

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <new>
 #include <string>
 
@@ -70,6 +71,7 @@ class App {
   enum class WifiWork { Idle, ScanRequested, ScanReady, ScanFailed, JoinRequested, Joined, JoinFailed, Restore };
   enum class FavoriteWork : uint8_t { None, List, Search, Add, Remove, Quote, BackgroundSummary, Weather };
   enum class FavoritePage : uint8_t { Closed, List, Search, Results, Detail };
+  enum class WeatherPage : uint8_t { Current, Hourly, Daily };
 
   tab5::Selection selection_;
   tab5::Board board_;
@@ -97,6 +99,7 @@ class App {
   bool favoriteQuoteLoading_ = false;
   bool favoriteQuoteFailed_ = false;
   bool weatherMode_ = false;
+  WeatherPage weatherPage_ = WeatherPage::Current;
   bool weatherLoaded_ = false;
   bool weatherFailed_ = false;
   std::atomic<bool> weatherVisibleRequested_{false};
@@ -491,11 +494,11 @@ class App {
       d.setTextDatum(lgfx::textdatum_t::middle_left);
       d.setFont(&fonts::lgfxJapanGothic_24);
       d.setTextColor(white, bg);
-      drawFitted("天気予報", 402, 39, 270);
-      d.setFont(&fonts::lgfxJapanGothic_16);
+      drawFitted("天気予報", 402, 39, 140);
+      d.setFont(&fonts::lgfxJapanGothic_24);
       d.setTextColor(muted, bg);
       const char* label = weather_.location[0] ? weather_.location : "現在地";
-      drawFitted(label, 672, 39, 190);
+      drawClipped(label, 558, 39, 300);
       d.fillRect(888, 0, 368, 80, bg);
       d.setTextDatum(lgfx::textdatum_t::top_left);
       d.setFont(&fonts::lgfxJapanGothic_20);
@@ -795,141 +798,199 @@ class App {
     return "天気情報";
   }
 
+  static void drawWeatherIcon(lgfx::LGFXBase& d, int cx, int cy, int size, int code) {
+    const int r = size / 7;
+    const bool rain = (code >= 51 && code <= 67) || (code >= 80 && code <= 82);
+    const bool snow = (code >= 71 && code <= 77) || code == 85 || code == 86;
+    const bool thunder = code >= 95 && code <= 99;
+    const bool fog = code == 45 || code == 48;
+    const bool partly = code == 1 || code == 2;
+    const float stroke = std::max(1.6f, size / 44.0f);
+    if (code == 0) {
+      d.fillCircle(cx, cy, size / 4, amber);
+      for (int a = 0; a < 8; ++a) {
+        const float angle = a * 0.785398f;
+        d.drawWideLine(cx + int(cosf(angle) * size / 3), cy + int(sinf(angle) * size / 3),
+                       cx + int(cosf(angle) * size / 2.3f), cy + int(sinf(angle) * size / 2.3f), stroke, amber);
+      }
+      return;
+    }
+    if (partly) {
+      d.fillCircle(cx - size / 5, cy - size / 5, size / 6, amber);
+      d.drawWideLine(cx - size / 5, cy - size * 3 / 7, cx - size / 5, cy - size / 2, stroke, amber);
+      d.drawWideLine(cx - size * 3 / 7, cy - size / 5, cx - size / 2, cy - size / 5, stroke, amber);
+    }
+    const int baseY = cy + (rain || snow || thunder || fog ? 0 : size / 8);
+    d.fillRoundRect(cx - size / 3, baseY - r / 2, size * 2 / 3, r * 2, r, blue);
+    d.fillCircle(cx - size / 6, baseY - r / 3, r, blue);
+    d.fillCircle(cx + size / 12, baseY - r, r + 2, blue);
+    if (fog) {
+      for (int i = 0; i < 2; ++i)
+        d.drawWideLine(cx - size / 3, cy + size / 3 + i * r, cx + size / 3, cy + size / 3 + i * r, stroke, muted);
+    } else if (thunder) {
+      const int bend = baseY + size * 3 / 8;
+      d.drawWideLine(cx + size / 8, baseY + r, cx - size / 10, bend, stroke, amber);
+      d.drawWideLine(cx - size / 10, bend, cx + size / 12, bend, stroke, amber);
+      d.drawWideLine(cx + size / 12, bend, cx - size / 7, cy + size * 5 / 8, stroke, amber);
+    } else if (snow) {
+      for (int i = -1; i <= 1; ++i) {
+        const int x = cx + i * size / 4;
+        const int y = cy + size / 2;
+        d.drawLine(x - r / 2, y, x + r / 2, y, blue);
+        d.drawLine(x, y - r / 2, x, y + r / 2, blue);
+      }
+    } else if (rain) {
+      for (int i = -1; i <= 1; ++i)
+        d.drawWideLine(cx + i * size / 4, cy + size / 3, cx + i * size / 4 - r / 2, cy + size / 2, stroke, blue);
+    }
+  }
+
+  void drawWeatherWrapped(const char* text, int x, int y, int width, int lineHeight, int maxLines) {
+    if (!text || !*text) return;
+    auto& d = M5.Display;
+    const auto* bytes = reinterpret_cast<const unsigned char*>(text);
+    const size_t length = strlen(text);
+    size_t offset = 0;
+    for (int lineNo = 0; lineNo < maxLines && offset < length; ++lineNo) {
+      char lineText[128]{};
+      size_t used = 0;
+      while (offset < length) {
+        size_t n = bytes[offset] < 0x80 ? 1 : (bytes[offset] & 0xE0) == 0xC0 ? 2 : (bytes[offset] & 0xF0) == 0xE0 ? 3 : 4;
+        if (offset + n > length || used + n >= sizeof(lineText)) break;
+        memcpy(lineText + used, bytes + offset, n); lineText[used + n] = 0;
+        if (d.textWidth(lineText) > width) { lineText[used] = 0; break; }
+        used += n; offset += n;
+      }
+      if (!used && offset < length) { ++offset; continue; }
+      d.drawString(lineText, x, y + lineNo * lineHeight);
+    }
+  }
+
+  void drawWeatherTabs() {
+    auto& d = M5.Display;
+    constexpr int xs[] = {40, 448, 856};
+    const char* labels[] = {"現在", "時間別", "週間"};
+    for (int i = 0; i < 3; ++i) {
+      const bool selected = static_cast<int>(weatherPage_) == i;
+      d.fillRoundRect(xs[i], 104, 384, 54, 12, selected ? selectedControl : panel);
+      d.setTextDatum(lgfx::textdatum_t::middle_center);
+      d.setFont(&fonts::lgfxJapanGothic_24);
+      d.setTextColor(selected ? bg : white, selected ? selectedControl : panel);
+      d.drawString(labels[i], xs[i] + 192, 131);
+    }
+  }
+
   void drawWeather() {
     auto& d = M5.Display;
     d.fillRect(24, 88, 1232, 536, bg);
+    drawWeatherTabs();
     if (!weatherLoaded_) {
       d.setTextDatum(lgfx::textdatum_t::middle_center);
       d.setFont(&fonts::lgfxJapanGothic_32);
       d.setTextColor(weatherFailed_ ? amber : muted, bg);
-      d.drawString(weatherFailed_ ? "天気を取得できません" : "天気を取得しています", 640, 332);
+      d.drawString(weatherFailed_ ? "天気を取得できません" : "天気を取得しています", 640, 372);
       return;
     }
-
     d.setTextDatum(lgfx::textdatum_t::top_left);
-    d.setFont(&fonts::lgfxJapanGothic_20);
+    d.setFont(&fonts::lgfxJapanGothic_16);
     d.setTextColor(weather_.status == WeatherData::Status::Unavailable ? amber : muted, bg);
     const char* state = weatherFailed_ ? "再取得に失敗。前回の情報を表示中" :
                         weather_.status == WeatherData::Status::Ok ? "最新" :
                         weather_.status == WeatherData::Status::Partial ? "一部の情報を表示中" : "取得できません";
-    d.drawString(state, 40, 89);
+    d.drawString(state, 40, 166);
     if (weather_.hasLocation) {
       char observed[32], observedLabel[64];
       epochText(weather_.observedAtEpoch, observed, sizeof(observed));
       snprintf(observedLabel, sizeof(observedLabel), "位置確認 %s JST", observed);
       d.setTextDatum(lgfx::textdatum_t::top_right);
       d.setTextColor(muted, bg);
-      d.drawString(observedLabel, 1238, 89);
+      d.drawString(observedLabel, 1238, 166);
     }
-
-    d.fillRoundRect(40, 122, 438, 166, 14, panel);
     d.setTextDatum(lgfx::textdatum_t::top_left);
-    d.setFont(&fonts::lgfxJapanGothic_20);
-    d.setTextColor(muted, panel);
-    drawFitted(weather_.location[0] ? weather_.location : "現在地", 60, 140, 390);
-    if (weather_.current.valid) {
-      char temperature[24], humidity[32];
-      snprintf(temperature, sizeof(temperature), "%d°", weather_.current.temperatureC);
-      snprintf(humidity, sizeof(humidity), "湿度 %d%%", weather_.current.humidityPct);
-      d.setFont(&fonts::lgfxJapanGothic_40);
-      d.setTextColor(white, panel);
-      drawFitted(temperature, 60, 173, 220);
-      d.setFont(&fonts::lgfxJapanGothic_24);
-      d.setTextColor(blue, panel);
-      drawFitted(weatherDescription(weather_.current.weatherCode), 286, 189, 166);
-      d.setFont(&fonts::lgfxJapanGothic_20);
-      d.setTextColor(muted, panel);
-      d.drawString(humidity, 60, 250);
-    } else {
-      d.setFont(&fonts::lgfxJapanGothic_24);
-      d.setTextColor(muted, panel);
-      d.drawString("現在の気象情報なし", 60, 199);
-    }
-
-    d.fillRoundRect(500, 122, 738, 166, 14, panel);
-    d.setTextDatum(lgfx::textdatum_t::top_left);
-    d.setFont(&fonts::lgfxJapanGothic_20);
-    d.setTextColor(blue, panel);
-    d.drawString("気象庁の地域予報", 522, 138);
-    if (weather_.jma.valid) {
-      char issuedTime[32], issued[48];
-      epochText(weather_.jma.issuedAtEpoch, issuedTime, sizeof(issuedTime));
-      snprintf(issued, sizeof(issued), "発表 %s JST", issuedTime);
-      d.setFont(&fonts::lgfxJapanGothic_16);
-      d.setTextColor(muted, panel);
-      drawFitted(weather_.jma.area, 522, 171, 370);
-      d.setTextDatum(lgfx::textdatum_t::top_right);
-      drawFitted(issued, 1212, 171, 300);
-      d.setFont(&fonts::lgfxJapanGothic_24);
-      d.setTextColor(white, panel);
-      d.setTextDatum(lgfx::textdatum_t::top_left);
-      drawClipped(weather_.jma.forecast, 522, 207, 690);
-    } else {
-      d.setFont(&fonts::lgfxJapanGothic_24);
-      d.setTextColor(muted, panel);
-      d.drawString("地域予報を取得できません", 522, 203);
-    }
-
-    d.setTextDatum(lgfx::textdatum_t::top_left);
-    d.setFont(&fonts::lgfxJapanGothic_20);
-    d.setTextColor(white, bg);
-    d.drawString("時間ごとの予報  Open-Meteo", 40, 304);
-    if (weather_.hourlyCount) {
-      const int cardWidth = 288;
-      for (uint8_t i = 0; i < weather_.hourlyCount; ++i) {
-        const int row = i / 4;
-        const int column = i % 4;
-        const int x = 40 + column * 300;
-        const int y = 338 + row * 88;
+    if (weatherPage_ == WeatherPage::Current) {
+      d.fillRoundRect(40, 194, 430, 392, 16, panel);
+      d.fillRoundRect(492, 194, 746, 392, 16, panel);
+      d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(white, panel);
+      d.drawString("現在の天気", 68, 216);
+      if (weather_.current.valid) {
+        drawWeatherIcon(d, 178, 365, 150, weather_.current.weatherCode);
+        char temperature[24], humidity[32];
+        snprintf(temperature, sizeof(temperature), "%d°", weather_.current.temperatureC);
+        snprintf(humidity, sizeof(humidity), "湿度  %d%%", weather_.current.humidityPct);
+        d.setFont(&fonts::lgfxJapanGothic_40); d.setTextColor(white, panel);
+        d.drawString(temperature, 280, 300);
+        d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(blue, panel);
+        d.drawString(weatherDescription(weather_.current.weatherCode), 280, 368);
+        d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(muted, panel);
+        d.drawString(humidity, 280, 422);
+      } else {
+        d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(muted, panel);
+        d.drawString("現在の気象情報なし", 72, 358);
+      }
+      d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(blue, panel);
+      d.drawString("気象庁の地域予報", 522, 216);
+      if (weather_.jma.valid) {
+        char issuedTime[32], issued[48];
+        epochText(weather_.jma.issuedAtEpoch, issuedTime, sizeof(issuedTime));
+        snprintf(issued, sizeof(issued), "発表 %s JST", issuedTime);
+        d.setFont(&fonts::lgfxJapanGothic_16); d.setTextColor(muted, panel);
+        drawFitted(weather_.jma.area, 522, 258, 365);
+        d.setTextDatum(lgfx::textdatum_t::top_right); drawFitted(issued, 1208, 258, 280);
+        d.setTextDatum(lgfx::textdatum_t::top_left);
+        d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(white, panel);
+        drawWeatherWrapped(weather_.jma.forecast, 522, 306, 680, 42, 6);
+      } else {
+        d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(muted, panel);
+        d.drawString("地域予報を取得できません", 522, 322);
+      }
+    } else if (weatherPage_ == WeatherPage::Hourly) {
+      d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(white, bg);
+      d.drawString("時間別予報  Open-Meteo", 40, 194);
+      for (uint8_t i = 0; i < weather_.hourlyCount && i < 8; ++i) {
+        const int x = 40 + (i % 4) * 300, y = 236 + (i / 4) * 174;
         const auto& hour = weather_.hourly[i];
-        d.fillRoundRect(x, y, cardWidth, 76, 10, panel);
-        char timeLabel[8], temperature[20], precipitation[24];
+        d.fillRoundRect(x, y, 284, 154, 14, panel);
+        char timeLabel[8], temperature[20], rain[24];
         snprintf(timeLabel, sizeof(timeLabel), "%.*s", 5, hour.time + 11);
         snprintf(temperature, sizeof(temperature), "%d°", hour.temperatureC);
-        snprintf(precipitation, sizeof(precipitation), "降水 %d%%", hour.precipitationPct);
-        d.setTextDatum(lgfx::textdatum_t::top_left);
-        d.setFont(&fonts::lgfxJapanGothic_20);
-        d.setTextColor(muted, panel);
-        d.drawString(timeLabel, x + 14, y + 11);
-        d.setFont(&fonts::lgfxJapanGothic_24);
-        d.setTextColor(white, panel);
-        d.drawString(temperature, x + 83, y + 9);
-        d.setFont(&fonts::lgfxJapanGothic_16);
-        d.setTextColor(blue, panel);
-        drawFitted(weatherDescription(hour.weatherCode), x + 154, y + 15, 118);
-        d.setTextColor(muted, panel);
-        d.drawString(precipitation, x + 14, y + 47);
+        snprintf(rain, sizeof(rain), "降水 %d%%", hour.precipitationPct);
+        d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(muted, panel);
+        d.drawString(timeLabel, x + 18, y + 16);
+        drawWeatherIcon(d, x + 62, y + 91, 72, hour.weatherCode);
+        d.setFont(&fonts::lgfxJapanGothic_32); d.setTextColor(white, panel);
+        d.drawString(temperature, x + 112, y + 62);
+        d.setFont(&fonts::lgfxJapanGothic_16); d.setTextColor(blue, panel);
+        d.drawString(rain, x + 144, y + 100);
+        d.setTextColor(muted, panel); drawFitted(weatherDescription(hour.weatherCode), x + 144, y + 126, 120);
       }
+      if (!weather_.hourlyCount) { d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(muted, bg); d.drawString("時間予報はありません", 40, 280); }
     } else {
-      d.setFont(&fonts::lgfxJapanGothic_20);
-      d.setTextColor(muted, bg);
-      d.drawString("時間予報はありません", 40, 344);
+      d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(white, bg);
+      d.drawString("週間予報  Open-Meteo", 40, 194);
+      for (uint8_t i = 0; i < weather_.dailyCount && i < 5; ++i) {
+        const int x = 40 + i * 240;
+        const auto& day = weather_.daily[i];
+        d.fillRoundRect(x, 236, 224, 322, 14, panel);
+        char dateText[8], temperature[32], rain[24];
+        snprintf(dateText, sizeof(dateText), "%c%c/%c%c", day.date[5], day.date[6], day.date[8], day.date[9]);
+        snprintf(temperature, sizeof(temperature), "%d°  /  %d°", day.maxC, day.minC);
+        snprintf(rain, sizeof(rain), "降水 %d%%", day.precipitationPct);
+        d.setTextDatum(lgfx::textdatum_t::middle_center);
+        d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(white, panel);
+        d.drawString(dateText, x + 112, 272);
+        drawWeatherIcon(d, x + 112, 365, 116, day.weatherCode);
+        d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(blue, panel);
+        drawFitted(weatherDescription(day.weatherCode), x + 112, 440, 188);
+        d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(white, panel);
+        d.drawString(temperature, x + 112, 490);
+        d.setFont(&fonts::lgfxJapanGothic_16); d.setTextColor(muted, panel);
+        d.drawString(rain, x + 112, 526);
+      }
+      if (!weather_.dailyCount) { d.setTextDatum(lgfx::textdatum_t::top_left); d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(muted, bg); d.drawString("週間予報はありません", 40, 280); }
     }
-
-    d.setFont(&fonts::lgfxJapanGothic_20);
-    d.setTextColor(white, bg);
-    d.drawString("日ごとの予報  Open-Meteo", 40, 522);
-    for (uint8_t i = 0; i < weather_.dailyCount; ++i) {
-      const int x = 40 + i * 240;
-      const auto& day = weather_.daily[i];
-      d.fillRoundRect(x, 554, 228, 54, 9, panel);
-      char dateText[8], temperatures[32], precipitation[20];
-      snprintf(dateText, sizeof(dateText), "%c%c/%c%c", day.date[5], day.date[6], day.date[8], day.date[9]);
-      snprintf(temperatures, sizeof(temperatures), "%d° / %d°", day.minC, day.maxC);
-      snprintf(precipitation, sizeof(precipitation), "%d%%", day.precipitationPct);
-      d.setTextDatum(lgfx::textdatum_t::top_left);
-      d.setFont(&fonts::lgfxJapanGothic_16);
-      d.setTextColor(muted, panel);
-      d.drawString(dateText, x + 12, 561);
-      d.setFont(&fonts::lgfxJapanGothic_20);
-      d.setTextColor(white, panel);
-      d.drawString(temperatures, x + 70, 559);
-      d.setFont(&fonts::lgfxJapanGothic_16);
-      d.setTextColor(blue, panel);
-      drawFitted(weatherDescription(day.weatherCode), x + 12, 584, 120);
-      d.setTextColor(muted, panel);
-      d.drawString(precipitation, x + 166, 584);
-    }
+    d.setTextDatum(lgfx::textdatum_t::top_left);
+    d.setFont(&fonts::lgfxJapanGothic_16); d.setTextColor(muted, bg);
+    d.drawString("地点名 HeartRails Geo API／出典 国土交通省「位置参照情報ダウンロードサービス」を加工して作成", 40, 608);
   }
 
   void drawFavoritesPage() {
@@ -2394,6 +2455,14 @@ class App {
     }
     if (favoritePage_ != FavoritePage::Closed) {
       handleFavoritesTap(x, y);
+      return;
+    }
+    if (weatherMode_ && y >= 104 && y < 158) {
+      if (x >= 40 && x < 424) weatherPage_ = WeatherPage::Current;
+      else if (x >= 448 && x < 832) weatherPage_ = WeatherPage::Hourly;
+      else if (x >= 856 && x < 1240) weatherPage_ = WeatherPage::Daily;
+      else return;
+      redraw();
       return;
     }
     if (diagnostic_) {

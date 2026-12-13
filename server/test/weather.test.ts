@@ -42,8 +42,17 @@ describe("weather API", () => {
       if (url.hostname === "vistink.example") return json({
         latitude: 35.6895, longitude: 139.6917, label: "Chiyoda-ku", observedAt: "2026-12-13T02:58:00.123Z",
       });
+      if (url.hostname === "geoapi.heartrails.com") {
+        expect(url.searchParams.get("method")).toBe("searchByGeoLocation");
+        expect(url.searchParams.get("x")).toBe("139.692");
+        expect(url.searchParams.get("y")).toBe("35.690");
+        return json({ response: { location: [
+          { prefecture: "東京都", city: "中央区", distance: 1400 },
+          { prefecture: "東京都", city: "千代田区", town: "内幸町", x: "139.69", y: "35.68", distance: 150 },
+        ] } });
+      }
       if (url.pathname === "/bosai/common/const/area.json") return json({
-        offices: { "130000": { name: "東京都", enName: "Tokyo" } },
+        offices: { "130000": { name: "東京予報区", enName: "Tokyo" } },
         class10s: { "130010": { name: "東京地方", enName: "Tokyo area", parent: "130000" } },
         class15s: { "130011": { name: "２３区西部", enName: "Tokyo 23 wards west", parent: "130010" } },
         class20s: { "1310100": { name: "千代田区", enName: "Chiyoda City", parent: "130011" } },
@@ -94,7 +103,7 @@ describe("weather API", () => {
     };
     expect(weather).toMatchObject({
       version: 1, status: "ok",
-      location: { label: "Chiyoda City", observed_at: "2026-12-13T02:58:00Z" },
+      location: { label: "東京都 千代田区", observed_at: "2026-12-13T02:58:00Z" },
       current: { temperature_c: 21, weather_code: 2, humidity_pct: 55 },
       jma: { area: "東京地方", issued_at: "2026-12-13T02:00:00Z", forecast: "晴れ時々くもり" },
     });
@@ -109,7 +118,7 @@ describe("weather API", () => {
     const cached = await get("/v1/weather", owner.token, env);
     expect(cached.status).toBe(200);
     expect(await cached.json()).toEqual(weather);
-    expect(upstream).toHaveBeenCalledTimes(4);
+    expect(upstream).toHaveBeenCalledTimes(5);
   });
 
   it("returns the replay fixture without requesting Vistink or weather providers", async () => {

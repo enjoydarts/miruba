@@ -21,7 +21,7 @@ The summary returns `{items:[{ticker,name,price_e4,change_bp,kind,quality,day,as
 
 `GET /v1/weather` uses the same device authentication, request limits, and HTTP framing as the market board. Send an empty GET with no query parameters. The response contains Open-Meteo current conditions, up to eight hourly forecasts and five daily forecasts, and a textual Japan Meteorological Agency forecast when a matching area is available. Hourly times are local to the forecast location. The location observation and JMA issue timestamps include a UTC offset.
 
-The status is `ok` when both weather sources are available, `partial` when one is available, or `unavailable` when neither is available. Missing sections are null or empty arrays. A live installation supplies a location to one configured device. Responses include the time of the location observation and may include a locality name. Replay supplies synthetic data.
+The status is `ok` when both weather sources are available, `partial` when one is available, or `unavailable` when neither is available. Missing sections are null or empty arrays. A live installation supplies a location to one configured device. Responses include the time of the location observation and may include a Japanese prefecture and municipality resolved by HeartRails Geo API. Replay supplies synthetic data.
 
 ## Built-in market board
 
