@@ -145,6 +145,58 @@ describe("device HTTP API on local D1", () => {
     expect(requested.filter((path) => path === "/api/real-time/AAPL.US")).toHaveLength(1);
   });
 
+  it("looks up Tokyo security codes and caches daily closes through J-Quants", async () => {
+    const at = Date.parse("2026-12-11T01:20:00Z");
+    let now = at;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    let listings = 0;
+    let daily = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, options) => {
+      const url = new URL(String(input));
+      expect(url.hostname).toBe("api.jquants.com");
+      expect(new Headers(options?.headers).get("x-api-key")).toBe("fixture-jq");
+      if (url.pathname === "/v2/equities/master") {
+        listings++;
+        expect(["7203", "72030"]).toContain(url.searchParams.get("code"));
+        return Response.json({ data: [{ Code: "72030", CoName: "トヨタ自動車", CoNameEn: "Toyota Motor Corporation", Mkt: "0111" }] });
+      }
+      if (url.pathname === "/v2/equities/bars/daily") {
+        daily++;
+        expect(["7203", "72030"]).toContain(url.searchParams.get("code"));
+        return Response.json({ data: [
+          { Date: "2026-12-09", Code: "72030", C: 3000 },
+          { Date: "2026-12-10", Code: "72030", C: 3150 },
+          { Date: "2026-12-11", Code: "72030", C: 4000 },
+        ] });
+      }
+      return Response.json({ data: [] });
+    });
+    const live = {
+      MARKET_MODE: "live", MARKET_SCHEDULE: "active", MARKET_COLLECTION_PAUSED: "false",
+      MARKET_JQ_REQUESTS_DAY: "100", JQUANTS_API_KEY: "fixture-jq",
+    };
+    const { token } = await device();
+    const call = (path: string, method = "GET") => {
+      now += 1000;
+      return get(path, token, live, "192.0.2.53", method);
+    };
+    expect(await (await call("/v1/tickers?q=7203")).json())
+      .toMatchObject({ items: [{ ticker: "7203.TSE" }] });
+    expect(await (await call("/v1/tickers?q=72030")).json())
+      .toMatchObject({ items: [{ ticker: "7203.TSE" }] });
+    expect(listings).toBe(1);
+    const tickerPath = "/v1/favorites/7203.TSE";
+    expect((await call(tickerPath, "PUT")).status).toBe(200);
+    now = at + 60000;
+    await runScheduled({ DB, ...live }, now, fetch, () => now);
+    expect(daily).toBe(1);
+    expect(await (await call(tickerPath)).json()).toMatchObject({
+      ticker: "7203.TSE",
+      quote: { kind: "daily", source: "jquants", day: "2026-12-10",
+        price_e4: 31500000, prev_e4: 30000000, change_bp: 500 },
+    });
+  });
+
   it("uses durable rolling limits, rejects revoked tokens and keeps health minimal", async () => {
     const now = Date.parse("2026-12-11T01:15:00Z");
     const time = vi.spyOn(Date, "now").mockReturnValue(now);

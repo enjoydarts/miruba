@@ -63,9 +63,9 @@ After the probe checks, repeat the upload command with `SKETCH=MirubaTab5` and i
 
 ## Favorites
 
-Open **Favorites** (お気に入り), then **Ticker search** (銘柄検索) from the market board. Use the on-screen keyboard to enter a ticker, security code, or company name in Latin characters. The A164 edition also accepts text input from the physical keyboard. The catalog includes built-in indicators and supported US and Tokyo listings. Include the exchange suffix to distinguish listings, such as `AAPL.US` and `7203.TSE`. Select **Add** (追加) to save a result. The server stores up to eight favorites for each registered device.
+Open **Favorites** (お気に入り), then **Ticker search** (銘柄検索) from the market board. Enter a US ticker or company name in Latin characters, such as `AAPL.US` or `Apple`. For Tokyo listings, enter the exchange's security code, such as `7203`. The on-screen keyboard works on both editions, and the A164 edition also accepts text from the physical keyboard. Select **Add** (追加) to save a result. The server stores up to eight favorites for each registered device.
 
-Open a saved ticker to view its latest available price, change from the previous close, and 5-, 20-, and 60-day closing-price charts. Use the timestamps and quote labels to see when the price was observed. A newly added ticker may show placeholders while the server collects its first data. Use **Refresh** to reload the latest stored quote. Remove a ticker from the favorites screen.
+Open a saved ticker to view its latest available price, change from the previous close, and 5-, 20-, and 60-day closing-price charts. Tokyo listings use J-Quants daily closes. US listings use EODHD daily closes and, in active mode, delayed quotes when available. A newly added ticker may show placeholders while the server collects its first data. Use **Refresh** to reload the latest stored quote. Remove a ticker from the favorites screen.
 
 ## Provision over USB
 

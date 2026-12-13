@@ -2,6 +2,7 @@ import builtIns from "../../config/symbols.json" with { type: "json" };
 import { finishAttempt, readProviderState, reserveAttempt, upsertProviderState } from "./database.ts";
 import type { BoardCache, D1Database } from "./database.ts";
 import type { Env } from "./env.ts";
+import { searchJapaneseTicker } from "./jq-favorites.ts";
 import type { Job } from "./market.ts";
 import { searchFavoriteTickers, validateFavoriteTicker } from "./upstream.ts";
 import type { UpstreamError } from "./upstream.ts";
@@ -41,29 +42,34 @@ export function favoriteJobSymbol(ticker: string): string {
 export async function searchFavorites(env: Env, db: D1Database, query: string, nowS: number): Promise<FavoriteItem[]> {
   const normalized = query.trim().replace(/\s+/g, " ").toUpperCase();
   if (normalized.length < 1 || normalized.length > 48) return [];
+  const japaneseCode = /^(\d[A-Z0-9]{3})0?(?:\.TSE)?$/.exec(normalized)?.[1];
+  const cacheKey = japaneseCode ? `jquants:${japaneseCode}` : normalized;
+  const provider = japaneseCode ? "jquants" : "eodhd";
+  const token = japaneseCode ? env.JQUANTS_API_KEY : env.EODHD_API_TOKEN;
+  const limit = Number((japaneseCode ? env.MARKET_JQ_REQUESTS_DAY : env.MARKET_EOD_UNITS_DAY) ?? 0);
 
   const builtInsFound = builtInTickers().filter((item) =>
     item.ticker.includes(normalized) || item.name.toUpperCase().includes(normalized));
   if (env.MARKET_MODE !== "live") {
     const synthetic = replayTickers.filter((item) =>
-      item.ticker.includes(normalized) || item.name.toUpperCase().includes(normalized));
+      item.ticker.includes(japaneseCode ?? normalized) || item.name.toUpperCase().includes(normalized));
     return mergeTickers([...builtInsFound, ...synthetic]).slice(0, 10).map(publicItem);
   }
-  if (env.MARKET_COLLECTION_PAUSED !== "false" || !env.EODHD_API_TOKEN) {
+  if (env.MARKET_COLLECTION_PAUSED !== "false" || !token || !Number.isSafeInteger(limit) || limit <= 0) {
     return mergeTickers(builtInsFound).slice(0, 10).map(publicItem);
   }
 
-  const cached = await readSearchCache(db, normalized, nowS);
+  const cached = await readSearchCache(db, cacheKey, nowS);
   if (cached?.state === "ready") return mergeTickers([...builtInsFound, ...cached.items]).slice(0, 10).map(publicItem);
 
   const claimed = await db.prepare(`INSERT INTO favorite_search_cache(query,expires_s,results_json,state)
     VALUES(?,?, '[]','pending') ON CONFLICT(query) DO UPDATE SET expires_s=excluded.expires_s,
       results_json='[]',state='pending' WHERE favorite_search_cache.expires_s<=? RETURNING query`)
-    .bind(normalized, nowS + 20, nowS).first<{ query: string }>();
+    .bind(cacheKey, nowS + 20, nowS).first<{ query: string }>();
   if (!claimed) {
     for (let attempt = 0; attempt < 10; attempt++) {
       await new Promise((resolve) => setTimeout(resolve, 100));
-      const pending = await readSearchCache(db, normalized, nowS);
+      const pending = await readSearchCache(db, cacheKey, nowS);
       if (pending?.state === "ready") return mergeTickers([...builtInsFound, ...pending.items]).slice(0, 10).map(publicItem);
     }
     return builtInsFound.slice(0, 10).map(publicItem);
@@ -71,24 +77,24 @@ export async function searchFavorites(env: Env, db: D1Database, query: string, n
 
   const now = new Date(nowS * 1000);
   const slotS = Math.floor(nowS / 300) * 300;
-  const job: Job = { provider: "eodhd", dataset: "search", symbol: `SEARCH:${await searchKey(normalized)}`, slotS, units: 1 };
-  const limit = Number(env.MARKET_EOD_UNITS_DAY ?? 0);
+  const job: Job = { provider, dataset: "search", symbol: `SEARCH:${await searchKey(cacheKey)}`, slotS, units: 1 };
   const day = now.toISOString().slice(0, 10);
-  const providerState = await readProviderState(db, "eodhd");
-  if (await favoriteProviderPaused(db, providerState, env.EODHD_API_TOKEN, nowS)) {
+  const providerState = await readProviderState(db, provider);
+  if (await favoriteProviderPaused(db, provider, providerState, token, nowS)) {
     await db.prepare("UPDATE favorite_search_cache SET expires_s=?,results_json='[]',state='ready' WHERE query=?")
-      .bind(nowS + 60, normalized).run();
+      .bind(nowS + 60, cacheKey).run();
     return builtInsFound.slice(0, 10).map(publicItem);
   }
-  const reserved = await reserveAttempt(db, job, 0, day, Number.isSafeInteger(limit) && limit > 0 ? limit : 0, nowS);
+  const reserved = await reserveAttempt(db, job, 0, day, limit, nowS);
   if (!reserved) {
     await db.prepare("UPDATE favorite_search_cache SET expires_s=?,results_json='[]',state='ready' WHERE query=?")
-      .bind(nowS + 60, normalized).run();
+      .bind(nowS + 60, cacheKey).run();
     return builtInsFound.slice(0, 10).map(publicItem);
   }
 
   try {
-    const results = await searchFavoriteTickers(normalized, env.EODHD_API_TOKEN);
+    const results = japaneseCode ? await searchJapaneseTicker(japaneseCode, token)
+      : await searchFavoriteTickers(normalized, token);
     const normalizedResults: FavoriteTicker[] = [];
     for (const result of results.slice(0, 10)) {
       const validated = validateFavoriteTicker(result.ticker);
@@ -99,7 +105,7 @@ export async function searchFavorites(env: Env, db: D1Database, query: string, n
     for (const item of items) await saveTicker(db, item, nowS);
     const cachedItems = items.filter((item) => !builtInsFound.some((builtin) => builtin.ticker === item.ticker));
     await db.prepare("UPDATE favorite_search_cache SET expires_s=?,results_json=?,state='ready' WHERE query=?")
-      .bind(nowS + 300, JSON.stringify(cachedItems), normalized).run();
+      .bind(nowS + 300, JSON.stringify(cachedItems), cacheKey).run();
     await finishAttempt(db, job, 0, nowS, "ok");
     return items.map(publicItem);
   } catch (cause) {
@@ -110,12 +116,12 @@ export async function searchFavorites(env: Env, db: D1Database, query: string, n
       const resumeAt = pauseReason === "budget"
         ? Math.floor((nowS + 86400) / 86400) * 86400
         : nowS + Math.max(60, Math.ceil((failure.retryAfterMs ?? 0) / 1000));
-      const credential = pauseReason === "auth" ? await secretHash(env.EODHD_API_TOKEN) : null;
-      await upsertProviderState(db, { provider: "eodhd", pause_reason: pauseReason, paused_until_s: pauseReason === "auth" ? null : resumeAt,
+      const credential = pauseReason === "auth" ? await secretHash(token) : null;
+      await upsertProviderState(db, { provider, pause_reason: pauseReason, paused_until_s: pauseReason === "auth" ? null : resumeAt,
         credential_hash: credential, updated_s: nowS });
     }
     await db.prepare("UPDATE favorite_search_cache SET expires_s=?,results_json='[]',state='ready' WHERE query=?")
-      .bind(nowS + 60, normalized).run();
+      .bind(nowS + 60, cacheKey).run();
     await finishAttempt(db, job, 0, nowS, "error");
     return builtInsFound.slice(0, 10).map(publicItem);
   }
@@ -137,12 +143,13 @@ async function searchKey(query: string): Promise<string> {
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-async function favoriteProviderPaused(db: D1Database, state: Awaited<ReturnType<typeof readProviderState>>, token: string, nowS: number): Promise<boolean> {
+async function favoriteProviderPaused(db: D1Database, provider: Job["provider"], state: Awaited<ReturnType<typeof readProviderState>>,
+  token: string, nowS: number): Promise<boolean> {
   if (!state?.pause_reason) return false;
   if (state.pause_reason === "auth") {
     const credential = await secretHash(token);
     if (state.credential_hash === credential) return true;
-    await upsertProviderState(db, { provider: "eodhd", pause_reason: null, paused_until_s: null, credential_hash: null, updated_s: nowS });
+    await upsertProviderState(db, { provider, pause_reason: null, paused_until_s: null, credential_hash: null, updated_s: nowS });
     return false;
   }
   return state.paused_until_s !== null && state.paused_until_s > nowS;

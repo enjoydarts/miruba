@@ -39,11 +39,11 @@ export async function searchFavoriteTickers(query: string, token: string, fetche
   const value = query.trim();
   if (value.length > 48 || !/[\p{L}\p{N}]/u.test(value) || /[\u0000-\u001f\u007f]/.test(value)) return [];
   const exact = validateFavoriteTicker(value);
-  const exchange = exact?.exchange ?? (/^\d{4}$/.test(value) ? "TSE" : undefined);
+  const exchange = "US";
   const providerQuery = exact ? exact.ticker.slice(0, -(exact.exchange.length + 1)) : value;
   const url = new URL(`https://eodhd.com/api/search/${encodeURIComponent(providerQuery)}`);
   const params = new URLSearchParams({ api_token: token, fmt: "json", limit: "30" });
-  if (exchange) params.set("exchange", exchange);
+  params.set("exchange", exchange);
   url.search = params.toString();
   const response = await request(fetcher, url, {});
   if (!response.ok) throw statusError(response, Date.now());
@@ -57,7 +57,7 @@ export async function searchFavoriteTickers(query: string, token: string, fetche
         typeof row.Name !== "string" || typeof row.Type !== "string" ||
         typeof row.Currency !== "string" || !favoriteTypes.has(row.Type.toLowerCase())) continue;
     const metadata = validateFavoriteTicker(`${row.Code}.${row.Exchange}`);
-    if (!metadata || (exchange && metadata.exchange !== exchange) ||
+    if (!metadata || metadata.exchange !== exchange ||
         (exact && metadata.ticker !== exact.ticker) || !row.Name.trim() || row.Name.length > 160 ||
         !/^[A-Z]{3}$/.test(row.Currency)) continue;
     if (unique.has(metadata.ticker)) continue;
@@ -126,10 +126,15 @@ async function fetchDelayedForCode(symbol: string, code: string, timezone: strin
 export async function fetchTOPIXPage(from: string, to: string, page: string, key: string, fetcher: typeof fetch = fetch, clock: () => number = Date.now): Promise<{ bars: ReturnType<typeof parseJQuantsBars>["bars"]; next: string }> {
   const params = new URLSearchParams({ from: from.replaceAll("-", ""), to: to.replaceAll("-", "") });
   if (page) params.set("pagination_key", page);
-  const response = await request(fetcher, new URL(`https://api.jquants.com/v2/indices/bars/daily/topix?${params}`), { "x-api-key": key });
-  if (!response.ok) throw statusError(response, clock());
-  const parsed = parseJQuantsBars(await response.text());
+  const parsed = parseJQuantsBars(await fetchJQuantsBody("/indices/bars/daily/topix", params, key, fetcher, clock));
   return { bars: parsed.bars, next: parsed.paginationKey };
+}
+
+export async function fetchJQuantsBody(path: "/indices/bars/daily/topix" | "/equities/master" | "/equities/bars/daily",
+  params: URLSearchParams, key: string, fetcher: typeof fetch, clock: () => number): Promise<string> {
+  const response = await request(fetcher, new URL(`https://api.jquants.com/v2${path}?${params}`), { "x-api-key": key });
+  if (!response.ok) throw statusError(response, clock());
+  return response.text();
 }
 
 async function request(fetcher: typeof fetch, url: URL, headers: HeadersInit): Promise<Response> {

@@ -8,6 +8,7 @@ import { fetchDaily, fetchDelayed, fetchFavoriteDaily, fetchFavoriteDelayed, fet
 import type { UpstreamError } from "./upstream.ts";
 import type { Env } from "./env.ts";
 import { favoriteCatalog, favoriteJobSymbol } from "./favorites.ts";
+import { fetchJapaneseFavoritePage } from "./jq-favorites.ts";
 
 const allSymbols = ["N225", "TOPX", "GSPC", "IXIC", "SOX", "VIX", "USDJPY", "DJI", "NDX", "NYFANG"];
 type Outcome = { job: Job; attempt: number; result: string; endedS: number };
@@ -39,7 +40,7 @@ export async function runScheduled(env: Env, scheduledTime: number, upstreamFetc
       jobs.push({ ...job, provider, units: 1, pageNo: 0, retryAttempt: job.provider === provider ? (job as Job & { retryAttempt?: number }).retryAttempt : 0 } as Job);
     } else jobs.push(job);
   }
-  jobs.push(...await favoriteJobs(env, nowS, planMs, schedule, jobs, favorites));
+  jobs.push(...await favoriteJobs(env, planMs, schedule, jobs, favorites));
   jobs.sort((a, b) => jobPriority(a) - jobPriority(b));
   if (!jobs.length) return { jobs: 0, sent: 0, succeeded: 0 };
 
@@ -66,7 +67,7 @@ export async function runScheduled(env: Env, scheduledTime: number, upstreamFetc
     let finishedS: number;
     try {
       const resultData = job.provider === "jquants"
-        ? await collectTOPIX(env, slotJob, attempt, startedS, upstreamFetch, executionClock, outcomes)
+        ? await collectJQuantsDaily(env, slotJob, attempt, startedS, upstreamFetch, executionClock, outcomes)
         : job.dataset === "daily"
           ? await (job.symbol.startsWith("FAV:")
             ? collectFavoriteDaily(slotJob, env.EODHD_API_TOKEN!, upstreamFetch, executionClock)
@@ -122,21 +123,24 @@ export async function runScheduled(env: Env, scheduledTime: number, upstreamFetc
 
 const favoriteJobLimit = 8;
 
-async function favoriteJobs(env: Env, nowS: number, scheduledMs: number, schedule: string, existing: Job[], favoriteRows: Awaited<ReturnType<typeof favoriteCatalog>>): Promise<Job[]> {
-  if (!env.EODHD_API_TOKEN || env.MARKET_COLLECTION_PAUSED === "true" ||
+async function favoriteJobs(env: Env, scheduledMs: number, schedule: string, existing: Job[], favoriteRows: Awaited<ReturnType<typeof favoriteCatalog>>): Promise<Job[]> {
+  if (env.MARKET_COLLECTION_PAUSED === "true" ||
       (schedule !== "daily" && schedule !== "active")) return [];
   const favoritesToCollect = favoriteRows.filter((favorite) => {
     const symbol = favoriteJobSymbol(favorite.ticker);
-    if (symbol.startsWith("FAV:")) return true;
+    if (symbol.startsWith("FAV:")) {
+      if (favorite.market === "JP") return !!env.JQUANTS_API_KEY && positive(env.MARKET_JQ_REQUESTS_DAY) > 0;
+      return !!env.EODHD_API_TOKEN && positive(env.MARKET_EOD_UNITS_DAY) > 0;
+    }
     return env.MARKET_EXTRA_US !== "true" && ["DJI", "NDX", "NYFANG"].includes(symbol);
   });
   if (!favoritesToCollect.length) return [];
   const symbols = favoritesToCollect.map((favorite) => favoriteJobSymbol(favorite.ticker));
-  const stateRows = await env.DB.prepare(`SELECT symbol,dataset,last_try_s FROM ingest_state
-    JOIN json_each(?) favorites ON favorites.value=ingest_state.symbol WHERE provider='eodhd'`).bind(JSON.stringify(symbols)).all<{
-        symbol: string; dataset: string; last_try_s: number;
+  const stateRows = await env.DB.prepare(`SELECT provider,symbol,dataset,last_try_s FROM ingest_state
+    JOIN json_each(?) favorites ON favorites.value=ingest_state.symbol WHERE provider IN ('eodhd','jquants')`).bind(JSON.stringify(symbols)).all<{
+        provider: string; symbol: string; dataset: string; last_try_s: number;
       }>();
-  const stateMap = new Map(stateRows.results.map((state) => [`${state.symbol}:${state.dataset}`, state]));
+  const stateMap = new Map(stateRows.results.map((state) => [`${state.provider}:${state.symbol}:${state.dataset}`, state]));
   const now = new Date(Math.floor(scheduledMs / 60_000) * 60_000);
   const nowUtc = Math.floor(now.getTime() / 1000);
   const jpParts = zoned(now, "Asia/Tokyo"), usParts = zoned(now, "America/New_York");
@@ -145,21 +149,22 @@ async function favoriteJobs(env: Env, nowS: number, scheduledMs: number, schedul
     const symbol = favoriteJobSymbol(favorite.ticker);
     const market = favorite.market;
     if (market === "FX") continue; // The base collector already refreshes USD/JPY.
+    const provider = market === "JP" ? "jquants" : "eodhd";
     const parts = market === "JP" ? jpParts : usParts;
     const day = `${parts.year}-${String(parts.month).padStart(2, "0")}-${String(parts.day).padStart(2, "0")}`;
     const minute = parts.hour * 60 + parts.minute;
     const trading = isTradingDate(calendar, market, day);
     const dailyMinute = 18 * 60 + 30;
     const add = (dataset: "daily" | "delayed", dueMinute: number | null) => {
-      const state = stateMap.get(`${symbol}:${dataset}`);
+      const state = stateMap.get(`${provider}:${symbol}:${dataset}`);
       const slotS = dueMinute === null ? nowUtc : nowUtc - (minute - dueMinute) * 60;
       // Use the same slot on subsequent Cron minutes if the per-run cap deferred this job.
       if (state && (dueMinute === null || state.last_try_s >= slotS) ||
           existing.some((job) => job.symbol === symbol && job.dataset === dataset)) return;
-      planned.push({ job: { provider: "eodhd", dataset, symbol, slotS, units: 1 }, lastTry: state?.last_try_s ?? 0 });
+      planned.push({ job: { provider, dataset, symbol, slotS, units: 1 }, lastTry: state?.last_try_s ?? 0 });
     };
     add("daily", trading && minute >= dailyMinute ? dailyMinute : null);
-    if (schedule === "active") add("delayed", trading ? favoriteDelayedMinute(market, day, minute) : null);
+    if (schedule === "active" && market === "US") add("delayed", trading ? favoriteDelayedMinute(day, minute) : null);
   }
   return planned.sort((left, right) => left.lastTry - right.lastTry || left.job.symbol.localeCompare(right.job.symbol) ||
     left.job.dataset.localeCompare(right.job.dataset)).slice(0, favoriteJobLimit).map(({ job }) => job);
@@ -172,16 +177,11 @@ function zoned(date: Date, timezone: string) {
   return { year: Number(parts.year), month: Number(parts.month), day: Number(parts.day), hour: Number(parts.hour), minute: Number(parts.minute) };
 }
 
-function favoriteDelayedMinute(market: "JP" | "US", day: string, minute: number): number | null {
-  const close = marketCloseMinute(calendar, market, day);
-  const post = market === "JP" ? 15 * 60 + 55 : close + 30;
+function favoriteDelayedMinute(day: string, minute: number): number | null {
+  const close = marketCloseMinute(calendar, "US", day);
+  const post = close + 30;
   if (minute >= post && minute < post + 15) return post;
   const quarter = minute - minute % 15;
-  if (market === "JP") {
-    const morning = quarter >= 9 * 60 + 15 && quarter <= 11 * 60 + 30;
-    const afternoon = quarter >= 12 * 60 + 45 && quarter <= close;
-    return morning || afternoon ? quarter : null;
-  }
   return quarter >= 9 * 60 + 45 && quarter <= close ? quarter : null;
 }
 
@@ -239,9 +239,11 @@ async function collectFavoriteDelayed(job: Job, token: string, fetcher: typeof f
   return { symbol: job.symbol, trading_day: quote.tradingDay, asof_s: quote.asofS, price_e4: quote.priceE4,
     prev_e4: quote.previousE4, fetched_s: receivedS, source: "eodhd" };
 }
-async function collectTOPIX(env: Env, job: Job, initialAttempt: number, initialStartedS: number, fetcher: typeof fetch, clock: () => number, outcomes: Outcome[]): Promise<BarRow[] | void> {
+async function collectJQuantsDaily(env: Env, job: Job, initialAttempt: number, initialStartedS: number, fetcher: typeof fetch, clock: () => number, outcomes: Outcome[]): Promise<BarRow[] | void> {
   const count = await env.DB.prepare(`SELECT COUNT(*) AS n FROM bars WHERE symbol=?`).bind(job.symbol).first<{ n: number }>();
-  const end = dailyDate(job), from = addDay(end, count && count.n > 0 ? -10 : -120), key = env.JQUANTS_API_KEY;
+  const ticker = job.symbol.startsWith("FAV:") ? job.symbol.slice("FAV:".length) : null;
+  const end = ticker ? japaneseFavoriteEnd(job.slotS) : dailyDate(job);
+  const from = addDay(end, count && count.n > 0 ? -10 : -120), key = env.JQUANTS_API_KEY;
   if (!key) throw Object.assign(new Error("missing J-Quants credential"), { transient: false });
   const all: BarRow[] = [];
   let page = "";
@@ -256,7 +258,9 @@ async function collectTOPIX(env: Env, job: Job, initialAttempt: number, initialS
       pageStartedS = Math.floor(clock() / 1000);
       if (!await reserveAttempt(env.DB, pageJob, pageAttempt, new Date(pageStartedS * 1000).toISOString().slice(0, 10), positive(env.MARKET_JQ_REQUESTS_DAY), pageStartedS)) throw Object.assign(new Error("pagination reservation raced"), { transient: false });
     }
-    const result = await fetchTOPIXPage(from, end, page, key, fetcher, clock).catch((cause: unknown) => {
+    const loading = ticker ? fetchJapaneseFavoritePage(ticker, from, end, page, key, fetcher, clock)
+      : fetchTOPIXPage(from, end, page, key, fetcher, clock);
+    const result = await loading.catch((cause: unknown) => {
       if (pageNo > 0) outcomes.push({ job: pageJob, attempt: pageAttempt, result: "error", endedS: Math.floor(clock() / 1000) });
       throw cause;
     });
@@ -270,6 +274,14 @@ async function collectTOPIX(env: Env, job: Job, initialAttempt: number, initialS
   if (!all.length) throw Object.assign(new Error("no eligible bars"), { transient: false });
   return all;
 }
+function japaneseFavoriteEnd(slot: number): string {
+  const time = new Date(slot * 1000);
+  const day = localDate(time.getTime(), "Asia/Tokyo");
+  const { hour, minute } = zoned(time, "Asia/Tokyo");
+  const incomplete = isTradingDate(calendar, "JP", day) && hour * 60 + minute < marketCloseMinute(calendar, "JP", day);
+  return incomplete ? addDay(day, -1) : day;
+}
+
 async function findRetryJobs(env: Env, nowS: number): Promise<Job[]> {
   const due = await env.DB.prepare(`SELECT provider,dataset,symbol FROM ingest_state WHERE next_try_s IS NOT NULL AND next_try_s<=? AND error_code='upstream_error'`).bind(nowS).all<{ provider: "eodhd" | "jquants"; dataset: Dataset; symbol: string }>();
   const jobs: Job[] = [];

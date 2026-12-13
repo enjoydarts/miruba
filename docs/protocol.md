@@ -12,7 +12,7 @@ The favorites routes use the same device bearer token and rolling request limit 
 | `GET /v1/favorites/AAPL.US` | Read `{ticker,name,quote}`. |
 | `DELETE /v1/favorites/AAPL.US` | Remove a ticker and return the updated list. |
 
-Send mutation requests without a body. The favorite `quote` uses the same price scaling, timestamps, daily series and freshness fields as a board quote, with the canonical provider ticker in `quote.id`. A newly saved ticker can return `kind: "missing"` while collection is pending. A ticker outside the requesting device's list returns 404 on a quote read.
+Send mutation requests without a body. The favorite `quote` uses the same price scaling, timestamps, daily series and freshness fields as a board quote. The `quote.id` matches the returned ticker. Miruba represents a Tokyo security code such as `7203` as `7203.TSE`. A newly saved ticker can return `kind: "missing"` while collection is pending. A ticker outside the requesting device's list returns 404 on a quote read.
 
 ## Built-in market board
 
