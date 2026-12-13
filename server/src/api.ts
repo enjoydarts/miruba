@@ -1,5 +1,5 @@
 import { favoriteQuote, loadBoard, replayNames } from "./board.ts";
-import { addFavorite, favoriteItems, favoriteJobSymbol, getFavorite, readFavoriteCache, removeFavorite, searchFavorites } from "./favorites.ts";
+import { addFavorite, favoriteDetails, favoriteItems, favoriteJobSymbol, getFavorite, readFavoriteCache, readFavoriteCaches, removeFavorite, searchFavorites } from "./favorites.ts";
 import type { D1Database } from "./database.ts";
 import type { Env } from "./env.ts";
 
@@ -90,16 +90,17 @@ export async function serve(request: Request, env: Env, ctx: ExecutionContext) {
   }
   const searchRoute = path === "/v1/tickers";
   const listRoute = path === "/v1/favorites";
+  const summaryRoute = path === "/v1/favorites/summary";
   const favoriteMatch = /^\/v1\/favorites\/([^/]+)$/.exec(path);
   if (path !== "/healthz" && path !== "/readyz" && path !== "/v1/board" &&
-      !searchRoute && !listRoute && !favoriteMatch) {
+      !searchRoute && !listRoute && !summaryRoute && !favoriteMatch) {
     return failure(404, "not_found");
   }
-  const allowedMethod = path === "/v1/board" || searchRoute || listRoute ? "GET" : null;
-  if (allowedMethod && request.method !== allowedMethod && !(favoriteMatch && ["PUT", "DELETE"].includes(request.method))) {
+  const allowedMethod = path === "/v1/board" || searchRoute || listRoute || summaryRoute ? "GET" : null;
+  if (allowedMethod && request.method !== allowedMethod && !(favoriteMatch && !summaryRoute && ["PUT", "DELETE"].includes(request.method))) {
     return failure(405, "method_not_allowed", { Allow: allowedMethod });
   }
-  if (favoriteMatch && !["GET", "PUT", "DELETE"].includes(request.method)) {
+  if (favoriteMatch && !summaryRoute && !["GET", "PUT", "DELETE"].includes(request.method)) {
     return failure(405, "method_not_allowed", { Allow: "GET, PUT, DELETE" });
   }
   const queryKeys = [...url.searchParams.keys()];
@@ -158,6 +159,18 @@ export async function serve(request: Request, env: Env, ctx: ExecutionContext) {
       return json({ items: await searchFavorites(env, env.DB, query, nowS) });
     }
     if (listRoute) return json({ items: await favoriteItems(env.DB, deviceId) });
+    if (summaryRoute) {
+      const items = await favoriteDetails(env.DB, deviceId);
+      const caches = env.MARKET_MODE === "live" ? await readFavoriteCaches(env.DB, items) : new Map();
+      return json({ items: items.map((item) => {
+        const cache = caches.get(favoriteJobSymbol(item.ticker));
+        const result = favoriteQuote(cache ?? { bars: [], quotes: [], states: [] }, item, now, env,
+          env.MARKET_MODE !== "live");
+        return { ticker: item.ticker, name: item.name, price_e4: result.price_e4,
+          change_bp: result.change_bp, kind: result.kind, quality: result.quality,
+          day: result.day, as_of: result.as_of };
+      }) });
+    }
     if (favoriteMatch) {
       let ticker: string;
       try { ticker = decodeURIComponent(favoriteMatch[1]).toUpperCase(); }

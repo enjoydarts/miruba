@@ -267,6 +267,41 @@
         }
       }
     },
+    "/v1/favorites/summary": {
+      "get": {
+        "operationId": "listFavoriteQuoteSummaries",
+        "summary": "Read quote summaries for all favorites on the requesting device",
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Quotes in saved-list order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FavoriteSummaryList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/v1/favorites/{ticker}": {
       "parameters": [
         {
@@ -837,6 +872,63 @@
           "ticker",
           "name",
           "quote"
+        ],
+        "additionalProperties": false
+      },
+      "FavoriteSummary": {
+        "type": "object",
+        "properties": {
+          "ticker": {
+            "$ref": "#/components/schemas/TickerCode"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "price_e4": {
+            "$ref": "#/components/schemas/QuoteFields/properties/price_e4"
+          },
+          "change_bp": {
+            "$ref": "#/components/schemas/QuoteFields/properties/change_bp"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/QuoteFields/properties/kind"
+          },
+          "quality": {
+            "$ref": "#/components/schemas/QuoteFields/properties/quality"
+          },
+          "day": {
+            "$ref": "#/components/schemas/QuoteFields/properties/day"
+          },
+          "as_of": {
+            "$ref": "#/components/schemas/QuoteFields/properties/as_of"
+          }
+        },
+        "required": [
+          "ticker",
+          "name",
+          "price_e4",
+          "change_bp",
+          "kind",
+          "quality",
+          "day",
+          "as_of"
+        ],
+        "additionalProperties": false
+      },
+      "FavoriteSummaryList": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "$ref": "#/components/schemas/FavoriteSummary"
+            }
+          }
+        },
+        "required": [
+          "items"
         ],
         "additionalProperties": false
       }

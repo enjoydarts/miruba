@@ -50,6 +50,8 @@ struct NetworkMessage {
   uint32_t retryAfter = 0;
   tab5::Board board{};
   bool hasFavorites = false;
+  bool hasFavoriteSummary = false;
+  FavoriteSummaryData favoriteSummary{};
   bool favoriteRequestResult = false;
   uint32_t favoriteGeneration = 0;
   uint8_t favoriteResultType = 0;
@@ -62,12 +64,13 @@ struct NetworkMessage {
 
 class App {
   enum class WifiWork { Idle, ScanRequested, ScanReady, ScanFailed, JoinRequested, Joined, JoinFailed, Restore };
-  enum class FavoriteWork : uint8_t { None, List, Search, Add, Remove, Quote, BackgroundList };
+  enum class FavoriteWork : uint8_t { None, List, Search, Add, Remove, Quote, BackgroundSummary };
   enum class FavoritePage : uint8_t { Closed, List, Search, Results, Detail };
 
   tab5::Selection selection_;
   tab5::Board board_;
   FavoritesData favorites_{};
+  FavoriteSummaryData favoriteSummary_{};
   FavoritesData tickerResults_{};
   tab5::Quote favoriteQuote_{};
   FavoritePage favoritePage_ = FavoritePage::Closed;
@@ -253,6 +256,17 @@ class App {
       snprintf(out, size, "%02d/%02d 終値%s", month, day, stale);
     }
   }
+  static void favoriteSummaryTimeText(const FavoriteSummaryItem& item, char* out, size_t size) {
+    tab5::Quote quote;
+    quote.hasPrice = item.hasPrice;
+    quote.hasDay = item.hasDay;
+    quote.hasAsOf = item.hasAsOf;
+    quote.day = item.day;
+    quote.asOf = item.asOf;
+    quote.kind = item.kind;
+    quote.quality = item.quality;
+    quoteTimeText(quote, out, size);
+  }
 
   // Fit text to its column while always restoring the scale for subsequent drawing.
   static int drawFitted(lgfx::LGFXBase& d, const char* text, int x, int y, int width, float preferred = 1.0f) {
@@ -329,6 +343,7 @@ class App {
     if (configMutex_)
       xSemaphoreTake(configMutex_, portMAX_DELAY);
     favorites_ = FavoritesData{};
+    favoriteSummary_ = FavoriteSummaryData{};
     tickerResults_ = FavoritesData{};
     favoriteListPage_ = 0;
     tickerResultsPage_ = 0;
@@ -657,27 +672,39 @@ class App {
         d.setTextDatum(lgfx::textdatum_t::top_left);
         d.setTextColor(white, panel);
         d.setFont(&fonts::lgfxJapanGothic_24);
-        const bool quoteAvailable = std::strcmp(favoriteQuote_.ticker, item.ticker) == 0 &&
-                                    favoriteQuote_.hasPrice;
-        drawClipped(item.name, rect.x + 20, rect.y + 9,
-                    quoteAvailable ? 218 : rect.w - 40);
-        d.setFont(&fonts::lgfxJapanGothic_16);
-        d.setTextColor(muted, panel);
-        drawFitted(item.ticker, rect.x + 20, rect.y + 52, 218);
-        if (quoteAvailable) {
-          char value[40];
-          priceText(favoriteQuote_.price, value, sizeof(value));
-          d.setTextDatum(lgfx::textdatum_t::top_right);
-          d.setFont(&fonts::lgfxJapanGothic_24);
-          d.setTextColor(white, panel);
-          drawFitted(value, rect.x + rect.w - 20, rect.y + 12, 205);
-          if (favoriteQuote_.hasChange) {
-            char change[20];
-            snprintf(change, sizeof(change), "%+.2f%%", favoriteQuote_.changeBp / 100.0);
-            d.setFont(&fonts::lgfxJapanGothic_20);
-            d.setTextColor(changeColor(&favoriteQuote_), panel);
-            d.drawString(change, rect.x + rect.w - 20, rect.y + 55);
+        const FavoriteSummaryItem* summary = nullptr;
+        for (uint8_t i = 0; i < favoriteSummary_.count; ++i)
+          if (std::strcmp(favoriteSummary_.items[i].ticker, item.ticker) == 0) {
+            summary = &favoriteSummary_.items[i];
+            break;
           }
+        const bool quoteAvailable = summary && summary->hasPrice;
+        drawClipped(item.name, rect.x + 20, rect.y + 9, 180);
+        if (summary) {
+          const int right = rect.x + rect.w - 19;
+          const int priceEnd = summary->hasChange ? rect.x + rect.w - 154 : right;
+          char value[40];
+          if (quoteAvailable) priceText(summary->priceE4, value, sizeof(value));
+          else strlcpy(value, "—", sizeof(value));
+          d.setTextDatum(lgfx::textdatum_t::top_right);
+          d.setFont(&fonts::lgfxJapanGothic_32);
+          d.setTextColor(white, panel);
+          drawFitted(value, priceEnd, rect.y + 18, priceEnd - (rect.x + 205));
+          if (summary->hasChange) {
+            char change[20];
+            snprintf(change, sizeof(change), "%+.2f%%", summary->changeBp / 100.0);
+            d.setFont(&fonts::lgfxJapanGothic_24);
+            d.setTextColor(summary->changeBp > 0 ? green : summary->changeBp < 0 ? red : muted, panel);
+            drawFitted(change, right, rect.y + 23, 124, 1.08f);
+          }
+          char freshness[64];
+          favoriteSummaryTimeText(*summary, freshness, sizeof(freshness));
+          d.setTextDatum(lgfx::textdatum_t::top_left);
+          d.setFont(&fonts::lgfxJapanGothic_16);
+          d.setTextColor(summary->quality == 1 ? amber : muted, panel);
+          char tickerStatus[100];
+          snprintf(tickerStatus, sizeof(tickerStatus), "%s  %s", item.ticker, freshness);
+          drawFitted(tickerStatus, rect.x + 20, rect.y + 57, rect.w - 40);
         }
         continue;
       }
@@ -763,21 +790,53 @@ class App {
       const auto& data = favoritePage_ == FavoritePage::Results ? tickerResults_ : favorites_;
       {
         const uint8_t page = favoritePage_ == FavoritePage::Results ? tickerResultsPage_ : favoriteListPage_;
-        const uint8_t pages = std::max<uint8_t>(1, (data.count + 7) / 8);
-        const uint8_t first = page * 8;
-        const uint8_t shown = std::min<uint8_t>(8, data.count > first ? data.count - first : 0);
+        const uint8_t perPage = favoritePage_ == FavoritePage::Results ? 8 : 6;
+        const uint8_t pages = std::max<uint8_t>(1, (data.count + perPage - 1) / perPage);
+        const uint8_t first = page * perPage;
+        const uint8_t shown = std::min<uint8_t>(perPage, data.count > first ? data.count - first : 0);
         for (uint8_t row = 0; row < shown; ++row) {
           const uint8_t i = first + row;
-          const int y = 150 + int(row) * 48;
-          d.fillRoundRect(40, y, 1186, 42, 8, panel);
+          const bool resultRow = favoritePage_ == FavoritePage::Results;
+          const int rowHeight = resultRow ? 48 : 64;
+          const int y = 150 + int(row) * rowHeight;
+          d.fillRoundRect(40, y, 1186, rowHeight - 4, 8, panel);
           d.setTextDatum(lgfx::textdatum_t::top_left);
-          d.setFont(&fonts::lgfxJapanGothic_20);
+          d.setFont(resultRow ? &fonts::lgfxJapanGothic_20 : &fonts::lgfxJapanGothic_16);
           d.setTextColor(white, panel);
-          drawFitted(data.items[i].ticker, 58, y + 8, 210);
-          d.setFont(&fonts::lgfxJapanGothic_24);
-          drawClipped(data.items[i].name, 285, y + 8, 740);
-          if (favoritePage_ == FavoritePage::Results)
+          drawFitted(data.items[i].ticker, 58, y + (resultRow ? 8 : 7), 190);
+          d.setFont(resultRow ? &fonts::lgfxJapanGothic_24 : &fonts::lgfxJapanGothic_20);
+          drawClipped(data.items[i].name, 260, y + (resultRow ? 8 : 7), resultRow ? 740 : 460);
+          if (resultRow) {
             drawBoardButton({1060,static_cast<int16_t>(y + 1),150,40}, "追加", BoardIcon::Star, control, white);
+          } else {
+            const FavoriteSummaryItem* summary = nullptr;
+            for (uint8_t q = 0; q < favoriteSummary_.count; ++q)
+              if (!std::strcmp(favoriteSummary_.items[q].ticker, data.items[i].ticker)) {
+                summary = &favoriteSummary_.items[q]; break;
+              }
+            char value[40];
+            if (summary && summary->hasPrice) priceText(summary->priceE4, value, sizeof(value));
+            else strlcpy(value, "—", sizeof(value));
+            d.setTextDatum(lgfx::textdatum_t::top_right);
+            d.setFont(&fonts::lgfxJapanGothic_20);
+            d.setTextColor(white, panel);
+            drawFitted(value, 1010, y + 5, 210);
+            if (summary && summary->hasChange) {
+              char change[24];
+              snprintf(change, sizeof(change), "%+.2f%%", summary->changeBp / 100.0);
+              d.setFont(&fonts::lgfxJapanGothic_20);
+              d.setTextColor(summary->changeBp > 0 ? green : summary->changeBp < 0 ? red : muted, panel);
+              drawFitted(change, 1210, y + 5, 150);
+            }
+            if (summary) {
+              d.setTextDatum(lgfx::textdatum_t::top_left);
+              d.setFont(&fonts::lgfxJapanGothic_16);
+              d.setTextColor(summary->quality == 1 ? amber : muted, panel);
+              char freshness[48];
+              favoriteSummaryTimeText(*summary, freshness, sizeof(freshness));
+              drawFitted(freshness, 780, y + 35, 220);
+            }
+          }
         }
         if (!data.count) {
           d.setTextColor(muted, bg);
@@ -1215,12 +1274,14 @@ class App {
     if (xQueueReceive(queue, &previous, 0) == pdTRUE) {
       if (previous) {
         const bool hasNewFavoriteResult = next->hasFavorites || next->hasFavoriteQuote ||
-                                          next->favoriteRequestResult;
+                                          next->hasFavoriteSummary || next->favoriteRequestResult;
         const bool hasPreviousFavoriteResult = previous->hasFavorites || previous->hasFavoriteQuote ||
-                                               previous->favoriteRequestResult;
+                                               previous->hasFavoriteSummary || previous->favoriteRequestResult;
         if (!hasNewFavoriteResult && hasPreviousFavoriteResult &&
             next->configGeneration == previous->configGeneration) {
           next->hasFavorites = previous->hasFavorites;
+          next->hasFavoriteSummary = previous->hasFavoriteSummary;
+          next->favoriteSummary = previous->favoriteSummary;
           next->hasFavoriteQuote = previous->hasFavoriteQuote;
           next->favoriteQuote = previous->favoriteQuote;
           std::memcpy(next->favoriteName, previous->favoriteName, sizeof(next->favoriteName));
@@ -1307,7 +1368,8 @@ class App {
         (key == 0x4f || key == 0x50)) {
       auto& page = favoritePage_ == FavoritePage::Results ? tickerResultsPage_ : favoriteListPage_;
       const auto& data = favoritePage_ == FavoritePage::Results ? tickerResults_ : favorites_;
-      const uint8_t pages = std::max<uint8_t>(1, (data.count + 7) / 8);
+        const uint8_t perPage = favoritePage_ == FavoritePage::Results ? 8 : 6;
+        const uint8_t pages = std::max<uint8_t>(1, (data.count + perPage - 1) / perPage);
       if (key == 0x4f && page + 1 < pages) ++page;
       if (key == 0x50 && page > 0) --page;
       redraw();
@@ -1452,21 +1514,23 @@ class App {
                (tab5::Rect{264,560,108,64}.has(x,y) || tab5::Rect{384,560,108,64}.has(x,y))) {
       auto& page = favoritePage_ == FavoritePage::Results ? tickerResultsPage_ : favoriteListPage_;
       const auto& data = favoritePage_ == FavoritePage::Results ? tickerResults_ : favorites_;
-      const uint8_t pages = std::max<uint8_t>(1, (data.count + 7) / 8);
+      const uint8_t perPage = favoritePage_ == FavoritePage::Results ? 8 : 6;
+      const uint8_t pages = std::max<uint8_t>(1, (data.count + perPage - 1) / perPage);
       if (pages > 1) {
         if (x < 372 && page > 0) --page;
         if (x >= 384 && page + 1 < pages) ++page;
       }
       redraw();
     } else if (y >= 150 && y < 534) {
-      const int row = (y - 150) / 48;
+      const int rowHeight = favoritePage_ == FavoritePage::Results ? 48 : 64;
+      const int perPage = favoritePage_ == FavoritePage::Results ? 8 : 6;
+      const int row = (y - 150) / rowHeight;
       const auto& items = favoritePage_ == FavoritePage::Results ? tickerResults_ : favorites_;
-      const int index = favoritePage_ == FavoritePage::Results ? int(tickerResultsPage_) * 8 + row :
-                        int(favoriteListPage_) * 8 + row;
-      if (row >= 0 && row < 8 && index < items.count) {
+      const int index = int(favoritePage_ == FavoritePage::Results ? tickerResultsPage_ : favoriteListPage_) * perPage + row;
+      if (row >= 0 && row < perPage && index < items.count) {
         const auto& item = items.items[index];
         if (favoritePage_ == FavoritePage::Results) {
-          if (tab5::Rect{1060,static_cast<int16_t>(150 + row * 48),150,42}.has(x,y)) {
+          if (tab5::Rect{1060,static_cast<int16_t>(150 + row * rowHeight),150,42}.has(x,y)) {
             requestFavoriteWork(FavoriteWork::Add, item.ticker);
           }
         } else {
@@ -1609,8 +1673,10 @@ class App {
     esp_http_client_method_t method = HTTP_METHOD_GET;
     switch (work) {
       case FavoriteWork::List:
-      case FavoriteWork::BackgroundList:
         strlcpy(path, "/v1/favorites", sizeof(path));
+        break;
+      case FavoriteWork::BackgroundSummary:
+        strlcpy(path, "/v1/favorites/summary", sizeof(path));
         break;
       case FavoriteWork::Search: {
         size_t at = strlcpy(path, "/v1/tickers?q=", sizeof(path));
@@ -1644,10 +1710,33 @@ class App {
     message.configGeneration = generation;
     message.favoriteGeneration = favoriteGeneration;
     message.hasFavorites = false;
+    message.hasFavoriteSummary = false;
     message.hasFavoriteQuote = false;
     message.retryAfter = 0;
     message.favoriteResultType = static_cast<uint8_t>(work);
     message.favoriteRequestResult = true;
+    if (work == FavoriteWork::BackgroundSummary && result.error == FetchError::None &&
+        result.status == 404) {
+      // Older Workers do not have the summary route yet. Keep their list usable,
+      // and clear summary values so stale prices from another response are not shown.
+      result = fetchApi(config, "/v1/favorites", HTTP_METHOD_GET, response, 32768);
+      if (result.error == FetchError::None && result.status == 200) {
+        const char* json = reinterpret_cast<const char*>(response);
+        const bool valid = parseFavorites(json, result.length, message.favorites);
+        message.hasFavorites = valid;
+        message.hasFavoriteSummary = valid;
+        message.favoriteSummary = FavoriteSummaryData{};
+        message.configGeneration = generation;
+        message.favoriteGeneration = favoriteGeneration;
+        message.favoriteResultType = static_cast<uint8_t>(work);
+        message.favoriteRequestResult = valid;
+        report(message, valid ? "ONLINE" : "BAD FAVORITES", networkQueue_);
+        message.hasFavorites = false;
+        message.hasFavoriteSummary = false;
+        message.favoriteRequestResult = false;
+        return;
+      }
+    }
     if (result.error != FetchError::None || result.status != 200) {
       if (result.status == 429) {
         message.retryAfter = result.retryAfter > 0 && result.retryAfter <= 900
@@ -1662,7 +1751,11 @@ class App {
     }
     const char* json = reinterpret_cast<const char*>(response);
     bool valid = false;
-    if (work == FavoriteWork::List || work == FavoriteWork::BackgroundList || work == FavoriteWork::Search ||
+    if (work == FavoriteWork::BackgroundSummary) {
+      valid = parseFavoriteSummary(json, result.length, message.favoriteSummary, message.favorites);
+      message.hasFavoriteSummary = valid;
+      message.hasFavorites = valid;
+    } else if (work == FavoriteWork::List || work == FavoriteWork::Search ||
         work == FavoriteWork::Add || work == FavoriteWork::Remove) {
       valid = parseFavorites(json, result.length, message.favorites);
       message.hasFavorites = valid;
@@ -1676,6 +1769,7 @@ class App {
     }
     report(message, valid ? "ONLINE" : "BAD FAVORITES", networkQueue_);
     message.hasFavorites = false;
+    message.hasFavoriteSummary = false;
     message.hasFavoriteQuote = false;
     message.favoriteRequestResult = false;
   }
@@ -1692,6 +1786,7 @@ class App {
     uint32_t doNotSendBefore = 0;
     uint32_t lastRequestStarted = 0;
     bool replayMode = false;
+    bool summaryPending = true;
     static NetworkMessage message;
     DeviceConfig deviceConfig{};
     uint8_t* response =
@@ -1789,6 +1884,11 @@ class App {
       if (favoriteWorkRequested_.load() != FavoriteWork::None) {
         performFavoriteWork(deviceConfig, message, response, generation, replayMode, doNotSendBefore);
         refreshRequested_ = false;
+        if (summaryPending) {
+          FavoriteWork expected = FavoriteWork::None;
+          if (favoriteWorkRequested_.compare_exchange_strong(expected, FavoriteWork::BackgroundSummary))
+            summaryPending = false;
+        }
         continue;
       }
       FetchResult fetch = fetchBoard(deviceConfig, response, 32768);
@@ -1826,6 +1926,7 @@ class App {
         message.hasBoard = false;
         fetchOkay = true;
         delaySeconds = 5;
+        summaryPending = true;
       } else
         report(message, "BAD JSON", networkQueue_);
       if (!fetchOkay && waitSeconds < 300)
@@ -1847,6 +1948,11 @@ class App {
         FavoriteWork expected = FavoriteWork::None;
         if (favoriteWorkRequested_.compare_exchange_strong(expected, FavoriteWork::Quote))
           refreshRequested_ = true;
+      }
+      if (summaryPending) {
+        FavoriteWork expected = FavoriteWork::None;
+        if (favoriteWorkRequested_.compare_exchange_strong(expected, FavoriteWork::BackgroundSummary))
+          summaryPending = false;
       }
     }
     heap_caps_free(response);
@@ -2235,7 +2341,7 @@ class App {
       xTaskCreatePinnedToCore(networkTaskEntry, "miruba-net", 32768, this, 1, &networkTask_,
                               tskNO_AFFINITY);
     if (configured_ && networkTask_)
-      favoriteWorkRequested_ = FavoriteWork::BackgroundList;
+      favoriteWorkRequested_ = FavoriteWork::BackgroundSummary;
     selection_.market(board_.focus);
     if (!configured_ && !config_.wifiCount && networkTask_)
       openWifiSettings();
@@ -2369,40 +2475,56 @@ class App {
           const bool favoriteResponseCurrent =
               message->favoriteGeneration == favoriteRequestGeneration_.load();
           const bool favoritesRequestStillVisible =
-              favoriteResult == FavoriteWork::BackgroundList ||
+              favoriteResult == FavoriteWork::BackgroundSummary ||
               (favoriteResult == FavoriteWork::List && favoritePage_ == FavoritePage::List) ||
               ((favoriteResult == FavoriteWork::Add || favoriteResult == FavoriteWork::Search) &&
                favoritePage_ == FavoritePage::Results) ||
               (favoriteResult == FavoriteWork::Remove && favoritePage_ == FavoritePage::Detail);
           if (favoriteResponseCurrent && message->hasFavorites && favoritesRequestStillVisible) {
-            if (favoriteResult == FavoriteWork::BackgroundList ||
+            bool backgroundChanged = false;
+            if (favoriteResult == FavoriteWork::BackgroundSummary ||
                 message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::List) ||
                 message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::Add) ||
-                message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::Remove))
+                message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::Remove)) {
+              if (favoriteResult == FavoriteWork::BackgroundSummary &&
+                  std::memcmp(&favorites_, &message->favorites, sizeof(favorites_)) != 0)
+                backgroundChanged = true;
               favorites_ = message->favorites;
-            else
+            } else
               tickerResults_ = message->favorites;
             favoriteWork_ = FavoriteWork::None;
-            if (favoriteResult == FavoriteWork::BackgroundList) {
+            if (message->hasFavoriteSummary) {
+              if (std::memcmp(&favoriteSummary_, &message->favoriteSummary, sizeof(favoriteSummary_)) != 0)
+                backgroundChanged = true;
+              favoriteSummary_ = message->favoriteSummary;
+            }
+            if (favoriteResult == FavoriteWork::BackgroundSummary) {
               const int marketPages = std::max(1, tab5::visibleRows(selection_.current(), board_.extraUS).pageCount());
               const int favoritePages = favorites_.count ? (favorites_.count + 4) / 5 : 0;
-              if (page_ >= marketPages + favoritePages)
+              if (page_ >= marketPages + favoritePages) {
                 page_ = favorites_.count ? marketPages + favoritePages - 1 : marketPages - 1;
+                backgroundChanged = true;
+              }
             } else if (message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::List) ||
                 message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::Add) ||
                 message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::Remove)) {
               favoritePage_ = FavoritePage::List;
-              const uint8_t pages = std::max<uint8_t>(1, (favorites_.count + 7) / 8);
+              const uint8_t pages = std::max<uint8_t>(1, (favorites_.count + 5) / 6);
               if (favoriteListPage_ >= pages) favoriteListPage_ = pages - 1;
               if (message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::Remove)) {
                 favoriteViewing_ = false;
                 favoriteViewingRequested_ = false;
               }
+              if (favoriteResult == FavoriteWork::Add || favoriteResult == FavoriteWork::Remove) {
+                FavoriteWork expected = FavoriteWork::None;
+                favoriteWorkRequested_.compare_exchange_strong(expected, FavoriteWork::BackgroundSummary);
+              }
             } else {
               favoritePage_ = FavoritePage::Results;
               tickerResultsPage_ = 0;
             }
-            repaint = true;
+            if (favoriteResult != FavoriteWork::BackgroundSummary || backgroundChanged)
+              repaint = true;
           }
           const bool quoteMatchesSelection =
               std::strcmp(message->favoriteQuote.ticker, favoriteTicker_) == 0;
@@ -2426,7 +2548,8 @@ class App {
             favoriteQuoteFailed_ = true;
             repaint = true;
           }
-          if (favoriteResponseCurrent && message->favoriteRequestResult) {
+          if (favoriteResponseCurrent && message->favoriteRequestResult &&
+              favoriteResult != FavoriteWork::BackgroundSummary) {
             favoriteWork_ = FavoriteWork::None;
             repaint = true;
           }

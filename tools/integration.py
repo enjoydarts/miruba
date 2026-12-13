@@ -114,8 +114,18 @@ def favorites_roundtrip(port, token):
     assert model["quote"]["id"] == ticker and model["quote"]["source"] == "fixture"
     assert model["quote"]["series"][-1]["d"] < model["quote"]["day"]
     time.sleep(1.05)
+    summary = json.loads(expect(port, collection + "/summary", 200, token))
+    Draft202012Validator(
+        {"components": CONTRACT["components"], "$ref": "#/components/schemas/FavoriteSummaryList"},
+        format_checker=FormatChecker(),
+    ).validate(summary)
+    assert len(summary["items"]) == 1
+    row = summary["items"][0]
+    assert row["ticker"] == ticker and row["name"] == selected["name"]
+    for field in ("price_e4", "change_bp", "kind", "quality"):
+        assert row[field] == model["quote"][field]
     assert json.loads(expect(port, detail, 200, token, "DELETE")) == {"items": []}
-    print("Worker replay ticker search, favorite mutations and quote HTTP framing: OK")
+    print("Worker replay ticker search, favorite mutations, summary and quote HTTP framing: OK")
 
 
 def max_live_board(env, state, folder, decoder):

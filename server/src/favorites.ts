@@ -177,6 +177,13 @@ export async function favoriteItems(db: D1Database, deviceId: string): Promise<F
   return rows.results;
 }
 
+export async function favoriteDetails(db: D1Database, deviceId: string): Promise<FavoriteTicker[]> {
+  const rows = await db.prepare(`SELECT t.ticker,t.name,t.exchange,t.market,t.timezone,t.decimals
+    FROM device_favorites f JOIN favorite_tickers t ON t.ticker=f.ticker
+    WHERE f.device_id=? ORDER BY f.created_s,t.ticker`).bind(deviceId).all<FavoriteTicker>();
+  return rows.results;
+}
+
 export async function addFavorite(db: D1Database, deviceId: string, ticker: string, nowS: number, replay: boolean): Promise<"added" | "exists" | "full" | "unknown"> {
   const builtIn = builtInTickers().find((item) => item.ticker === ticker);
   const synthetic = replay ? replayTickers.find((item) => item.ticker === ticker) : undefined;
@@ -232,4 +239,31 @@ export async function readFavoriteCache(db: D1Database, symbol: string): Promise
       WHERE symbol=?`).bind(symbol).all<BoardCache["states"][number]>(),
   ]);
   return { bars: bars.results.reverse(), quotes: quotes.results, states: states.results };
+}
+
+/** Read cached market data for a device's favorites with a fixed number of D1 reads. */
+export async function readFavoriteCaches(db: D1Database, favorites: FavoriteItem[]): Promise<Map<string, BoardCache>> {
+  const symbols = [...new Set(favorites.map((item) => favoriteJobSymbol(item.ticker)))];
+  if (symbols.length === 0) return new Map();
+  const placeholders = symbols.map(() => "?").join(",");
+  const [bars, quotes, states] = await Promise.all([
+    db.prepare(`SELECT symbol,trading_day,close_e4,source,fetched_s FROM (
+      SELECT symbol,trading_day,close_e4,source,fetched_s,
+        ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trading_day DESC) AS rn
+      FROM bars WHERE symbol IN (${placeholders})
+    ) WHERE rn<=61 ORDER BY symbol,trading_day`)
+      .bind(...symbols).all<BoardCache["bars"][number]>(),
+    db.prepare(`SELECT symbol,trading_day,asof_s,price_e4,prev_e4,fetched_s,source FROM quotes
+      WHERE symbol IN (${placeholders}) ORDER BY symbol`)
+      .bind(...symbols).all<BoardCache["quotes"][number]>(),
+    db.prepare(`SELECT provider,dataset,symbol,last_try_s,last_ok_s,next_try_s,failures,error_code FROM ingest_state
+      WHERE symbol IN (${placeholders}) ORDER BY symbol`)
+      .bind(...symbols).all<BoardCache["states"][number]>(),
+  ]);
+  const caches = new Map<string, BoardCache>();
+  for (const symbol of symbols) caches.set(symbol, { bars: [], quotes: [], states: [] });
+  for (const row of bars.results) caches.get(row.symbol)?.bars.push(row);
+  for (const row of quotes.results) caches.get(row.symbol)?.quotes.push(row);
+  for (const row of states.results) caches.get(row.symbol)?.states.push(row);
+  return caches;
 }

@@ -62,6 +62,14 @@ describe("device HTTP API on local D1", () => {
     expect(favorite).toMatchObject({ ticker: "AAPL.US", quote: { id: "AAPL.US", source: "fixture" } });
     expect(favorite.quote.price_e4).toBeGreaterThan(0);
     expect(favorite.quote.series.length).toBeGreaterThan(0);
+    const summary = await (await call("/v1/favorites/summary", first.token)).json() as {
+      items: { ticker: string; price_e4: number | null; change_bp: number | null; kind: string;
+        quality: string; day: string | null; as_of: string | null }[];
+    };
+    expect(summary.items).toHaveLength(1);
+    expect(summary.items[0]).toMatchObject({ ticker: "AAPL.US", kind: "delayed", quality: "ok" });
+    expect(summary.items[0].price_e4).toBeGreaterThan(0);
+    expect(summary.items[0].change_bp).not.toBeNull();
     expect(await (await call(detail, first.token, "DELETE")).json()).toEqual({ items: [] });
     expect((await call(detail, first.token)).status).toBe(404);
     expect((await call("/v1/board", first.token)).status).toBe(200);
@@ -163,6 +171,10 @@ describe("device HTTP API on local D1", () => {
         ticker: "AAPL.US",
         quote: { id: "AAPL.US", kind: "delayed", source: "eodhd", price_e4: 1050000,
           prev_e4: 1000000, change_bp: 500, series: [{ d: "2026-12-09", c: 960000 }, { d: "2026-12-10", c: 1000000 }] },
+      });
+      expect(await (await call("/v1/favorites/summary", token)).json()).toMatchObject({
+        items: [{ ticker: "AAPL.US", price_e4: 1050000, change_bp: 500, kind: "delayed", quality: "ok",
+          day: "2026-12-11", as_of: "2026-12-11T14:44:00Z" }],
       });
     }
     expect(upstream).toHaveBeenCalledTimes(beforeRead);

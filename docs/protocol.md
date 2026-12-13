@@ -8,11 +8,14 @@ The favorites routes use the same device bearer token and rolling request limit 
 | --- | --- |
 | `GET /v1/tickers?q=AAPL` | Search the ticker catalog. Returns `{"items":[{"ticker":"AAPL.US","name":"Apple Inc."}]}` for a matching listing. |
 | `GET /v1/favorites` | Read the saved list in the same `items` format. |
+| `GET /v1/favorites/summary` | Read price, previous-close change, and observation time for every saved ticker in one response. |
 | `PUT /v1/favorites/AAPL.US` | Save a ticker returned by search. Returns the updated list. Repeating a successful add has the same effect as adding once. |
 | `GET /v1/favorites/AAPL.US` | Read `{ticker,name,quote}`. |
 | `DELETE /v1/favorites/AAPL.US` | Remove a ticker and return the updated list. |
 
 Send mutation requests without a body. The favorite `quote` uses the same price scaling, timestamps, daily series and freshness fields as a board quote. The `quote.id` matches the returned ticker. Miruba represents a Tokyo security code such as `7203` as `7203.TSE`. A newly saved ticker can return `kind: "missing"` while collection is pending. A ticker outside the requesting device's list returns 404 on a quote read.
+
+The summary returns `{items:[{ticker,name,price_e4,change_bp,kind,quality,day,as_of}]}` in saved-list order, with up to 32 items. It uses the same close selection and quote timestamps as the individual quote endpoint. The Worker reads stored quotes to serve both endpoints.
 
 ## Built-in market board
 

@@ -67,7 +67,7 @@ Open **Favorites** (お気に入り), then **Ticker search** (銘柄検索) from
 
 Open a saved ticker to view its latest available price, change from the previous close, and 5-, 20-, and 60-day closing-price charts. Tokyo listings use J-Quants daily closes. US listings use EODHD daily closes and, in active mode, delayed quotes when available. A newly added ticker may show placeholders while the server collects its first data. Use **Refresh** to reload the latest stored quote. Remove a ticker from the favorites screen.
 
-On the market board, **Comparison** (比較) cycles through index pages and then saved ticker pages. Tap any ticker in the right-hand column to open its quote in the main panel. When a different favorite is selected, the new ticker is shown while its price and chart load. Long names are shortened with an ellipsis to preserve the text size. The ticker is shown separately.
+On the market board, **Comparison** (比較) cycles through index pages and then saved ticker pages. Both use the same row layout for price, change from the previous close, and quote time. The saved ticker list also shows price and change. Tap a right-hand row to open its quote in the main panel. When a different favorite is selected, the new ticker is shown while its price and chart load. Long names are shortened with an ellipsis to preserve the text size.
 
 ## Provision over USB
 
