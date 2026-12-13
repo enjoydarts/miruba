@@ -67,6 +67,8 @@ Open **Favorites** (お気に入り), then **Ticker search** (銘柄検索) from
 
 Open a saved ticker to view its latest available price, change from the previous close, and 5-, 20-, and 60-day closing-price charts. Tokyo listings use J-Quants daily closes. US listings use EODHD daily closes and, in active mode, delayed quotes when available. A newly added ticker may show placeholders while the server collects its first data. Use **Refresh** to reload the latest stored quote. Remove a ticker from the favorites screen.
 
+On the market board, **Comparison** (比較) cycles through index pages and then saved ticker pages. Tap any ticker in the right-hand column to open its quote in the main panel.
+
 ## Provision over USB
 
 The device needs a reachable HTTPS origin, a trusted TLS certificate, an issued device token, and a 2.4 GHz Wi-Fi network. Register the hostname and optional port, for example `https://miruba.example.com:8443`. The firmware appends `/v1/board`.
