@@ -98,6 +98,8 @@ class App {
   bool touchWasDown_ = false;
   bool swallowTouch_ = false;
   int touchX_ = 0, touchY_ = 0;
+  uint32_t touchPresses_ = 0;
+  uint32_t keyboardEvents_ = 0;
   tab5::Target touchTarget_{tab5::Hit::None, -1};
   tab5::Symbol touchMain_ = tab5::Symbol::GSPC;
   int touchPage_ = 0;
@@ -740,6 +742,22 @@ class App {
         continue;
       if (c == '\n') {
         inputLine_[inputLength_] = 0;
+        if (!inputOverflow_ && std::strcmp(inputLine_, "INPUT_STATUS") == 0) {
+          unsigned supported = 0;
+          for (unsigned index = 0; index < wifiSettings_.count; ++index)
+            supported += wifiSettings_.networks[index].supported;
+#if MIRUBA_HAS_KEYBOARD
+          const bool keyboardReady = hasKeyboard_;
+#else
+          const bool keyboardReady = false;
+#endif
+          Serial.printf("TAB5 INPUT touch=%u presses=%lu keyboard=%u events=%lu page=%u ssids=%u supported=%u\n",
+                        unsigned(M5.Touch.isEnabled()), static_cast<unsigned long>(touchPresses_),
+                        unsigned(keyboardReady), static_cast<unsigned long>(keyboardEvents_),
+                        unsigned(wifiSettings_.page), wifiSettings_.count, supported);
+          clearInput();
+          continue;
+        }
         bool clear = std::strncmp(inputLine_, "CLEAR ", 6) == 0;
         bool valid = clear ? acceptClear(now) : acceptSet(now);
         if (!valid)
@@ -1137,35 +1155,40 @@ class App {
     redraw();
   }
 
-  void handleTap(int x, int y, uint32_t now) {
-    if (wifiSettings_.page != WifiSettings::Page::Closed) {
-      const auto input = wifiSettings_.tap(x, y);
-      switch (input.action) {
-        case WifiSettings::Action::Back:
-          if (wifiSettings_.page == WifiSettings::Page::Password)
-            wifiSettings_.showList();
-          else if (wifiSettings_.page == WifiSettings::Page::List)
-            wifiSettings_.page = WifiSettings::Page::Closed;
-          break;
-        case WifiSettings::Action::Scan:
+  void handleWifiInput(WifiSettings::Input input) {
+    switch (input.action) {
+      case WifiSettings::Action::Back:
+        if (wifiSettings_.page == WifiSettings::Page::Password)
           wifiSettings_.showList();
-          requestWifiScan();
-          break;
-        case WifiSettings::Action::Select:
+        else if (wifiSettings_.page == WifiSettings::Page::List)
+          wifiSettings_.page = WifiSettings::Page::Closed;
+        break;
+      case WifiSettings::Action::Scan:
+        wifiSettings_.showList();
+        requestWifiScan();
+        break;
+      case WifiSettings::Action::Select:
+        if (input.index < wifiSettings_.count) {
           wifiSettings_.choose(input.index);
           if (config_.wifiCount == 3 && !wifiSettings_.networks[input.index].saved)
             wifiSettings_.notice = "新しいWi-Fiを保存すると、最優先度が低い1件を置き換えます。";
-          break;
-        case WifiSettings::Action::Submit:
-          submitWifi(false);
-          break;
-        case WifiSettings::Action::UseSaved:
-          submitWifi(true);
-          break;
-        default:
-          break;
-      }
-      redraw();
+        }
+        break;
+      case WifiSettings::Action::Submit:
+        submitWifi(false);
+        break;
+      case WifiSettings::Action::UseSaved:
+        submitWifi(true);
+        break;
+      default:
+        break;
+    }
+    redraw();
+  }
+
+  void handleTap(int x, int y, uint32_t now) {
+    if (wifiSettings_.page != WifiSettings::Page::Closed) {
+      handleWifiInput(wifiSettings_.tap(x, y));
       return;
     }
     if (!configured_) {
@@ -1255,12 +1278,15 @@ class App {
     auto cfg = keyboard_.config();
     cfg.mode = m5::unit::tab5_keyboard::Mode::HID;
     cfg.start_periodic = true;
-    cfg.irq_pin = 50;
+    cfg.irq_pin = -1;
     keyboard_.config(cfg);
     Wire.end();
     if (!Wire.begin(0, 1, keyboard_.component_config().clock))
       return false;
-    return units_.add(keyboard_, Wire) && units_.begin();
+    if (!units_.add(keyboard_, Wire) || !units_.begin())
+      return false;
+    keyboard_.writeRgbMode(m5::unit::tab5_keyboard::RgbMode::Bind);
+    return true;
   }
   void keyboardAction(uint8_t key, uint32_t now) {
     tab5::Symbol symbol;
@@ -1378,14 +1404,18 @@ class App {
       for (int i = 0; i < 16 && !keyboard_.empty(); ++i) {
         const auto event = keyboard_.oldest();
         keyboard_.discard();
-        if (configured_ && wifiSettings_.page == WifiSettings::Page::Closed &&
-            event.type == m5::unit::tab5_keyboard::EventType::Hid && event.hid.keycode)
-          keyboardAction(event.hid.keycode, now);
+        if (event.type == m5::unit::tab5_keyboard::EventType::Hid && event.hid.keycode) {
+          ++keyboardEvents_;
+          if (wifiSettings_.page != WifiSettings::Page::Closed)
+            handleWifiInput(wifiSettings_.keyEvent(event.hid.keycode, event.modifier));
+          else if (configured_)
+            keyboardAction(event.hid.keycode, now);
+        }
       }
     }
 #endif
     if (detail.isPressed() && !swallowTouch_) {
-      if (M5.Touch.getCount() != 1) {
+      if (M5.Touch.getCount() != 1 && wifiSettings_.page == WifiSettings::Page::Closed) {
         touchWasDown_ = false;
         clearHolding_ = false;
         touchTarget_ = {tab5::Hit::None, -1};
@@ -1394,6 +1424,7 @@ class App {
         updateBrightness(now);
         swallowTouch_ = true;
       } else if (!touchWasDown_) {
+        ++touchPresses_;
         touchX_ = detail.x;
         touchY_ = detail.y;
         lastTouch_ = now;
@@ -1407,6 +1438,8 @@ class App {
             clearPending_ && diagnostic_ && tab5::Rect{560, 640, 168, 64}.has(touchX_, touchY_);
         if (clearHolding_)
           clearHoldStarted_ = now;
+        if (touchWifiPage_ != WifiSettings::Page::Closed)
+          handleTap(touchX_, touchY_, now);
       }
     } else if (!detail.isPressed() && swallowTouch_) {
       swallowTouch_ = false;
@@ -1421,12 +1454,10 @@ class App {
             tab5::Rect{560, 640, 168, 64}.has(detail.x, detail.y) && now - clearHoldStarted_ >= 5000)
           finishClear();
         clearHolding_ = false;
-      } else if (detail.wasReleased() && now - lastTouch_ <= 700 && touchWifiPage_ == wifiSettings_.page) {
-        if (touchWifiPage_ != WifiSettings::Page::Closed) {
-          if (samePosition)
-            handleTap(touchX_, touchY_, now);
-        } else if (sameTarget && touchMain_ == selection_.current() && touchPage_ == page_ &&
-                   touchExtra_ == board_.extraUS) {
+      } else if (detail.wasReleased() && now - lastTouch_ <= 700 &&
+                 touchWifiPage_ == WifiSettings::Page::Closed && wifiSettings_.page == touchWifiPage_) {
+        if (sameTarget && touchMain_ == selection_.current() && touchPage_ == page_ &&
+            touchExtra_ == board_.extraUS) {
           handleTap(detail.x, detail.y, now);
         }
       }

@@ -47,6 +47,7 @@ class WifiSettings {
   void open() {
     page = Page::List;
     firstVisible_ = 0;
+    keyboardIndex_ = 0;
     scanning = false;
     notice = nullptr;
     clearPassword();
@@ -79,6 +80,35 @@ class WifiSettings {
       case Page::Connecting:
         return {};
     }
+    return {};
+  }
+
+  // USB HID keyboard fallback for onboarding when the touch panel is unavailable.
+  // HID usages are the USB HID Keyboard/Keypad page; modifier bit 1 is either Shift.
+  Input keyEvent(uint8_t code, uint8_t modifier) {
+    const bool shift = (modifier & 0x22) != 0;
+    if (page == Page::List) {
+      if (code == 0x29) return {Action::Back, 0};  // Escape
+      if (code == 0x15) return {Action::Scan, 0};  // R
+      if (code == 0x28) {                         // Enter
+        const unsigned index = keyboardIndex_ < count && networks[keyboardIndex_].supported
+                                   ? keyboardIndex_ : firstSupported(0);
+        keyboardIndex_ = index;
+        return index < count ? Input{Action::Select, index} : Input{};
+      }
+      if (code == 0x52 || code == 0x51) moveKeyboardSelection(code == 0x52);
+      return {};
+    }
+    if (page != Page::Password) return {};
+    if (code == 0x29) {
+      clearPassword();
+      return {Action::Back, selected};
+    }
+    if (code == 0x28)
+      return passwordLength_ >= 8 ? Input{Action::Submit, selected} : Input{};
+    if (code == 0x2a) { erasePassword(); return {}; }
+    const char value = hidAscii(code, shift);
+    if (value) appendPassword(value);
     return {};
   }
 
@@ -131,6 +161,7 @@ class WifiSettings {
   static constexpr char Symbols[][11] = {"!@#$%^&*()", "-_=+[]{};:", "'\",.<>/?\\|"};
 
   unsigned firstVisible_ = 0;
+  unsigned keyboardIndex_ = 0;
   size_t passwordLength_ = 0;
   bool symbolLayer_ = false;
   bool shifted_ = false;
@@ -181,19 +212,25 @@ class WifiSettings {
     if (scanning) display.drawString("近くのネットワークを検索中", 36, 92);
     else if (notice) display.drawString(notice, 36, 92);
     else if (count == 0) display.drawString("見つかったネットワークはありません", 36, 92);
+    else display.drawString("タップで選択 / キーボード: ↑↓ 選択・Enter 決定・R 再検索・Esc 戻る", 36, 92);
+    const unsigned highlighted = keyboardIndex_ < count && networks[keyboardIndex_].supported
+                                     ? keyboardIndex_ : firstSupported(0);
 
     for (unsigned row = 0; row < VisibleNetworks && firstVisible_ + row < count; ++row) {
       const auto& network = networks[firstVisible_ + row];
       const auto rect = listRow(row);
       const uint16_t color = network.supported ? White : Disabled;
       display.fillRoundRect(rect.x, rect.y, rect.w, rect.h, 10, Panel);
+      const unsigned index = firstVisible_ + row;
+      if (index == highlighted && network.supported)
+        display.drawRoundRect(rect.x, rect.y, rect.w, rect.h, 10, Green);
       display.setTextDatum(0);
       display.setFont(&fonts::lgfxJapanGothic_20);
       display.setTextColor(color, Panel);
       display.drawString(network.ssid, rect.x + 18, rect.y + 8);
       char detail[64];
-      snprintf(detail, sizeof(detail), "%d dBm%s", int(network.rssi),
-               network.supported ? "" : "   非対応");
+      snprintf(detail, sizeof(detail), "%d dBm   %s", int(network.rssi),
+               network.supported ? "タップ/Enterで選択" : "非対応");
       display.setFont(&fonts::lgfxJapanGothic_12);
       display.setTextColor(network.supported ? Muted : Disabled, Panel);
       display.drawString(detail, rect.x + 18, rect.y + 42);
@@ -225,6 +262,7 @@ class WifiSettings {
     display.setTextColor(Muted, Background);
     display.setFont(&fonts::lgfxJapanGothic_12);
     display.drawString(notice ? notice : "ASCII 文字を入力してください", 36, 210);
+    display.drawString("A164: 入力 / Backspace: 削除 / Enter: 接続 / Esc: 戻る", 650, 210);
     if (symbolLayer_) {
       drawSymbolKeys(display);
     } else {
@@ -251,7 +289,7 @@ class WifiSettings {
       char label[2]{withShift(AlphaBottom[column]), 0};
       drawKey(display, wideKey(3, column + 1, 112), label);
     }
-    drawKey(display, wideKey(3, 8, 112), "⌫");
+    drawKey(display, wideKey(3, 8, 112), "削除");
     drawKey(display, wideKey(4, 0, 248), "記号");
     drawKey(display, wideKey(4, 2, 744), "Space");
     drawKey(display, wideKey(4, 8, 240), "完了", passwordLength_ >= 8);
@@ -267,7 +305,7 @@ class WifiSettings {
     drawKey(display, key(3, 0), "`");
     drawKey(display, key(3, 1), "~");
     drawKey(display, wideKey(3, 2, 744), "Space");
-    drawKey(display, wideKey(3, 8, 240), "⌫");
+    drawKey(display, wideKey(3, 8, 240), "削除");
     drawKey(display, wideKey(4, 0, 248), "英字");
     drawKey(display, wideKey(4, 8, 240), "完了", passwordLength_ >= 8);
   }
@@ -276,20 +314,30 @@ class WifiSettings {
     if (Back.has(x, y)) return {Action::Back, 0};
     if (Rescan.has(x, y)) {
       firstVisible_ = 0;
+      keyboardIndex_ = firstSupported(0);
       return {Action::Scan, 0};
     }
     if (Previous.has(x, y) && firstVisible_ >= VisibleNetworks) {
       firstVisible_ -= VisibleNetworks;
+      if (keyboardIndex_ >= firstVisible_ + VisibleNetworks) {
+        keyboardIndex_ = firstVisible_;
+        skipUnsupported(true);
+      }
       return {};
     }
     if (Next.has(x, y) && firstVisible_ + VisibleNetworks < count) {
       firstVisible_ += VisibleNetworks;
+      if (keyboardIndex_ < firstVisible_) {
+        keyboardIndex_ = firstVisible_;
+        skipUnsupported(true);
+      }
       return {};
     }
     for (unsigned row = 0; row < VisibleNetworks; ++row) {
       if (!listRow(row).has(x, y)) continue;
       const unsigned index = firstVisible_ + row;
       if (index >= count || !networks[index].supported) return {};
+      keyboardIndex_ = index;
       return {Action::Select, index};
     }
     return {};
@@ -363,6 +411,60 @@ class WifiSettings {
 
   char withShift(char letter) const {
     return shifted_ ? static_cast<char>(letter - 'a' + 'A') : letter;
+  }
+
+  unsigned firstSupported(unsigned start) const {
+    for (unsigned i = start; i < count; ++i) if (networks[i].supported) return i;
+    return count;
+  }
+
+  void skipUnsupported(bool forward) {
+    if (keyboardIndex_ >= count) return;
+    for (unsigned n = 0; n < count; ++n) {
+      if (keyboardIndex_ < count && networks[keyboardIndex_].supported) break;
+      if (forward) ++keyboardIndex_;
+      else if (keyboardIndex_) --keyboardIndex_;
+    }
+    if (keyboardIndex_ >= firstVisible_ + VisibleNetworks) firstVisible_ = keyboardIndex_;
+    if (keyboardIndex_ < firstVisible_) firstVisible_ = keyboardIndex_;
+  }
+
+  void moveKeyboardSelection(bool up) {
+    if (count == 0) return;
+    if (keyboardIndex_ >= count) keyboardIndex_ = firstSupported(0);
+    if (keyboardIndex_ >= count) return;
+    for (unsigned n = 0; n < count; ++n) {
+      if (up) {
+        if (keyboardIndex_ == 0) return;
+        --keyboardIndex_;
+      } else {
+        if (keyboardIndex_ + 1 >= count) return;
+        ++keyboardIndex_;
+      }
+      if (networks[keyboardIndex_].supported) break;
+    }
+    if (keyboardIndex_ < firstVisible_) firstVisible_ = keyboardIndex_;
+    if (keyboardIndex_ >= firstVisible_ + VisibleNetworks)
+      firstVisible_ = keyboardIndex_ - VisibleNetworks + 1;
+  }
+
+  static char hidAscii(uint8_t code, bool shift) {
+    if (code >= 0x04 && code <= 0x1d) {
+      const char c = static_cast<char>('a' + code - 0x04);
+      return shift ? static_cast<char>(c - 'a' + 'A') : c;
+    }
+    if (code >= 0x1e && code <= 0x27) {
+      static constexpr char plain[] = "1234567890";
+      static constexpr char shifted[] = "!@#$%^&*()";
+      return (shift ? shifted : plain)[code - 0x1e];
+    }
+    if (code == 0x2c) return ' ';
+    static constexpr char plain[] = "-=[]\\;'`,./";
+    static constexpr char shifted[] = "_+{}|:\"~<>?";
+    static constexpr uint8_t usages[] = {0x2d,0x2e,0x2f,0x30,0x31,0x33,0x34,0x35,0x36,0x37,0x38};
+    for (unsigned i = 0; i < sizeof(usages); ++i)
+      if (code == usages[i]) return (shift ? shifted : plain)[i];
+    return 0;
   }
 
   void appendPassword(char value) {
