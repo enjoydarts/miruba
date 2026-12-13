@@ -247,7 +247,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TickerList"
+                  "$ref": "#/components/schemas/FavoriteList"
                 }
               }
             }
@@ -335,7 +335,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TickerList"
+                  "$ref": "#/components/schemas/FavoriteList"
                 }
               }
             }
@@ -388,7 +388,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TickerList"
+                  "$ref": "#/components/schemas/FavoriteList"
                 }
               }
             }
@@ -782,6 +782,22 @@
           "items": {
             "type": "array",
             "maxItems": 10,
+            "items": {
+              "$ref": "#/components/schemas/Ticker"
+            }
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false
+      },
+      "FavoriteList": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "maxItems": 32,
             "items": {
               "$ref": "#/components/schemas/Ticker"
             }

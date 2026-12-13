@@ -79,6 +79,7 @@ class App {
   char favoriteRequestQuery_[24]{};
   char favoritePrice_[40]{};
   uint8_t favoriteIndex_ = 0;
+  uint8_t favoriteListPage_ = 0;
   uint8_t tickerResultsPage_ = 0;
   bool favoriteViewing_ = false;
   M5Canvas clockLayer_{&M5.Display};
@@ -278,6 +279,8 @@ class App {
       xSemaphoreTake(configMutex_, portMAX_DELAY);
     favorites_ = FavoritesData{};
     tickerResults_ = FavoritesData{};
+    favoriteListPage_ = 0;
+    tickerResultsPage_ = 0;
     favoriteQuote_ = tab5::Quote{};
     favoriteViewing_ = false;
     favoriteViewingRequested_ = false;
@@ -661,7 +664,9 @@ class App {
     } else {
       const auto& data = favoritePage_ == FavoritePage::Results ? tickerResults_ : favorites_;
       {
-        const uint8_t first = favoritePage_ == FavoritePage::Results ? tickerResultsPage_ * 8 : 0;
+        const uint8_t page = favoritePage_ == FavoritePage::Results ? tickerResultsPage_ : favoriteListPage_;
+        const uint8_t pages = std::max<uint8_t>(1, (data.count + 7) / 8);
+        const uint8_t first = page * 8;
         const uint8_t shown = std::min<uint8_t>(8, data.count > first ? data.count - first : 0);
         for (uint8_t row = 0; row < shown; ++row) {
           const uint8_t i = first + row;
@@ -682,9 +687,15 @@ class App {
                        "登録した銘柄はありません", 48, 180);
         }
         drawBoardButton({40,560,208,64}, "銘柄検索", BoardIcon::Search, selectedControl, bg);
-        if (favoritePage_ == FavoritePage::Results && data.count > 8)
-          drawBoardButton({264,560,240,64}, tickerResultsPage_ == 0 ? "次へ" : "前へ",
-                          BoardIcon::Compare, control, white);
+        if (pages > 1) {
+          drawBoardButton({264,560,108,64}, "前へ", BoardIcon::Back, control, white);
+          drawBoardButton({384,560,108,64}, "次へ", BoardIcon::Compare, control, white);
+          d.setFont(&fonts::lgfxJapanGothic_16);
+          d.setTextColor(muted, bg);
+          char pageLabel[16];
+          snprintf(pageLabel, sizeof(pageLabel), "%u / %u", unsigned(page + 1), unsigned(pages));
+          d.drawString(pageLabel, 506, 580);
+        }
         drawBoardButton({1040,560,216,64}, "戻る", BoardIcon::Back, control, white);
       }
     }
@@ -1163,6 +1174,16 @@ class App {
       }
       return;
     }
+    if ((favoritePage_ == FavoritePage::List || favoritePage_ == FavoritePage::Results) &&
+        (key == 0x4f || key == 0x50)) {
+      auto& page = favoritePage_ == FavoritePage::Results ? tickerResultsPage_ : favoriteListPage_;
+      const auto& data = favoritePage_ == FavoritePage::Results ? tickerResults_ : favorites_;
+      const uint8_t pages = std::max<uint8_t>(1, (data.count + 7) / 8);
+      if (key == 0x4f && page + 1 < pages) ++page;
+      if (key == 0x50 && page > 0) --page;
+      redraw();
+      return;
+    }
     if (favoritePage_ == FavoritePage::Detail && key == 0x29) {
       favoriteViewing_ = false;
       favoritePage_ = FavoritePage::List;
@@ -1238,14 +1259,21 @@ class App {
     } else if (tab5::Rect{1040,560,216,64}.has(x,y)) {
       favoritePage_ = FavoritePage::Closed;
       redraw();
-    } else if (favoritePage_ == FavoritePage::Results &&
-               tab5::Rect{264,560,240,64}.has(x,y)) {
-      tickerResultsPage_ = tickerResultsPage_ == 0 ? 1 : 0;
+    } else if ((favoritePage_ == FavoritePage::Results || favoritePage_ == FavoritePage::List) &&
+               (tab5::Rect{264,560,108,64}.has(x,y) || tab5::Rect{384,560,108,64}.has(x,y))) {
+      auto& page = favoritePage_ == FavoritePage::Results ? tickerResultsPage_ : favoriteListPage_;
+      const auto& data = favoritePage_ == FavoritePage::Results ? tickerResults_ : favorites_;
+      const uint8_t pages = std::max<uint8_t>(1, (data.count + 7) / 8);
+      if (pages > 1) {
+        if (x < 372 && page > 0) --page;
+        if (x >= 384 && page + 1 < pages) ++page;
+      }
       redraw();
     } else if (y >= 150 && y < 534) {
       const int row = (y - 150) / 48;
       const auto& items = favoritePage_ == FavoritePage::Results ? tickerResults_ : favorites_;
-      const int index = favoritePage_ == FavoritePage::Results ? int(tickerResultsPage_) * 8 + row : row;
+      const int index = favoritePage_ == FavoritePage::Results ? int(tickerResultsPage_) * 8 + row :
+                        int(favoriteListPage_) * 8 + row;
       if (row >= 0 && row < 8 && index < items.count) {
         const auto& item = items.items[index];
         if (favoritePage_ == FavoritePage::Results) {
@@ -2113,6 +2141,8 @@ class App {
                 message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::Add) ||
                 message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::Remove)) {
               favoritePage_ = FavoritePage::List;
+              const uint8_t pages = std::max<uint8_t>(1, (favorites_.count + 7) / 8);
+              if (favoriteListPage_ >= pages) favoriteListPage_ = pages - 1;
               if (message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::Remove)) {
                 favoriteViewing_ = false;
                 favoriteViewingRequested_ = false;

@@ -68,6 +68,36 @@ describe("device HTTP API on local D1", () => {
     expect(upstream).not.toHaveBeenCalled();
   });
 
+  it("allows 32 favorites, keeps adds idempotent at capacity, and rejects the 33rd", async () => {
+    let now = Date.parse("2026-12-11T01:15:00Z");
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { token } = await device();
+    const tickers = Array.from({ length: 33 }, (_, index) => `CAP${String(index).padStart(2, "0")}.US`);
+    for (const [index, ticker] of tickers.entries()) {
+      await DB.prepare(`INSERT INTO favorite_tickers(ticker,name,exchange,market,timezone,decimals,updated_s)
+        VALUES(?,?,'US','US','America/New_York',2,?)`)
+        .bind(ticker, `Capacity fixture ${index}`, now / 1000).run();
+    }
+
+    const save = (ticker: string) => {
+      now += 61000;
+      return get(`/v1/favorites/${ticker}`, token, {}, "192.0.2.54", "PUT");
+    };
+    let list: { items: { ticker: string }[] } = { items: [] };
+    for (const ticker of tickers.slice(0, 32)) {
+      const response = await save(ticker);
+      expect(response.status).toBe(200);
+      list = await response.json() as typeof list;
+    }
+    expect(list.items).toHaveLength(32);
+    expect((await save(tickers[0])).status).toBe(200);
+    const full = await save(tickers[32]);
+    expect(full.status).toBe(409);
+    expect(await (await get("/v1/favorites", token, {}, "192.0.2.54")).json()).toMatchObject({
+      items: expect.arrayContaining(tickers.slice(0, 32).map((ticker) => expect.objectContaining({ ticker }))),
+    });
+  });
+
   it("shares provider work across devices and serves live favorite prices from D1", async () => {
     const at = Date.parse("2026-12-11T14:59:00Z");
     let now = at;

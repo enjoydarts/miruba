@@ -192,7 +192,7 @@ export async function addFavorite(db: D1Database, deviceId: string, ticker: stri
     .bind(deviceId, ticker).first();
   if (exists) return "exists";
   const inserted = await db.prepare(`INSERT INTO device_favorites(device_id,ticker,created_s)
-    SELECT ?,?,? WHERE (SELECT count(*) FROM device_favorites WHERE device_id=?)<8
+    SELECT ?,?,? WHERE (SELECT count(*) FROM device_favorites WHERE device_id=?)<32
     ON CONFLICT(device_id,ticker) DO NOTHING RETURNING 1 AS added`)
     .bind(deviceId, ticker, nowS, deviceId).first<{ added: number }>();
   return inserted ? "added" : "full";

@@ -13,7 +13,8 @@ struct FavoriteItem {
 };
 
 struct FavoritesData {
-  FavoriteItem items[10]{};
+  // Four pages hold the initial watchlist and room for user additions.
+  FavoriteItem items[32]{};
   uint8_t count = 0;
 };
 
@@ -34,7 +35,7 @@ inline bool parseFavorites(const char* data, size_t size, FavoritesData& result)
   if (!parser.parse(root) || !exactKeys(root, {"items"}))
     return false;
   const auto* items = root.get("items");
-  if (!items || items->type != Json::Array || items->array.size() > 10)
+  if (!items || items->type != Json::Array || items->array.size() > 32)
     return false;
   FavoritesData parsed;
   for (const auto& item : items->array) {
