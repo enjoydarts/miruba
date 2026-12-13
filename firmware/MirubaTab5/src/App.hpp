@@ -51,6 +51,7 @@ struct NetworkMessage {
   tab5::Board board{};
   bool hasFavorites = false;
   bool favoriteRequestResult = false;
+  uint32_t favoriteGeneration = 0;
   uint8_t favoriteResultType = 0;
   FavoritesData favorites{};
   bool hasFavoriteQuote = false;
@@ -72,8 +73,10 @@ class App {
   FavoritePage favoritePage_ = FavoritePage::Closed;
   FavoriteWork favoriteWork_ = FavoriteWork::None;
   std::atomic<FavoriteWork> favoriteWorkRequested_{FavoriteWork::None};
+  std::atomic<uint32_t> favoriteRequestGeneration_{0};
   std::atomic<bool> favoriteViewingRequested_{false};
   char favoriteTicker_[32]{};
+  char favoriteRequestTicker_[32]{};
   char favoriteName_[64]{};
   char favoriteQuery_[24]{};
   char favoriteRequestQuery_[24]{};
@@ -83,7 +86,8 @@ class App {
   uint8_t tickerResultsPage_ = 0;
   bool favoriteViewing_ = false;
   bool favoriteDetailFromBoard_ = false;
-  bool boardFavoriteQuotePending_ = false;
+  bool favoriteQuoteLoading_ = false;
+  bool favoriteQuoteFailed_ = false;
   enum class DrawLayout : uint8_t { Unknown, Setup, Diagnostic, Board, FavoriteModal, FavoriteDetail, Wifi };
   DrawLayout lastDrawLayout_ = DrawLayout::Unknown;
   M5Canvas clockLayer_{&M5.Display};
@@ -329,12 +333,17 @@ class App {
     favoriteListPage_ = 0;
     tickerResultsPage_ = 0;
     favoriteQuote_ = tab5::Quote{};
+    favoriteQuoteLoading_ = false;
+    favoriteQuoteFailed_ = false;
+    favoriteRequestGeneration_.fetch_add(1);
     favoriteViewing_ = false;
     favoriteViewingRequested_ = false;
     favoritePage_ = FavoritePage::Closed;
+    favoriteDetailFromBoard_ = false;
     favoriteWork_ = FavoriteWork::None;
     favoriteWorkRequested_ = FavoriteWork::None;
     favoriteTicker_[0] = favoriteName_[0] = favoriteQuery_[0] = 0;
+    favoriteRequestTicker_[0] = 0;
     favoriteRequestQuery_[0] = 0;
     if (configMutex_)
       xSemaphoreGive(configMutex_);
@@ -490,7 +499,7 @@ class App {
   }
   const tab5::Quote* currentQuote() const {
     if (favoriteViewing_)
-      return &favoriteQuote_;
+      return std::strcmp(favoriteQuote_.ticker, favoriteTicker_) == 0 ? &favoriteQuote_ : nullptr;
     int i = board_.quoteIndex(selection_.current());
     return i < 0 ? nullptr : &board_.quotes[i];
   }
@@ -577,7 +586,9 @@ class App {
     d.setFont(&fonts::lgfxJapanGothic_20);
     d.setTextColor(muted, panel);
     if (!q || q->seriesCount == 0) {
-      d.drawString("確定日足なし", 52, 364);
+      d.drawString(favoriteViewing_ && favoriteQuoteLoading_ ? "価格・チャート取得中..." :
+                   favoriteViewing_ && favoriteQuoteFailed_ ? "取得失敗  再取得してください" :
+                   "確定日足なし", 52, 364);
       return;
     }
     const unsigned count = std::min<unsigned>(q->seriesCount, unsigned(period_));
@@ -1203,17 +1214,20 @@ class App {
     NetworkMessage* previous = nullptr;
     if (xQueueReceive(queue, &previous, 0) == pdTRUE) {
       if (previous) {
-        if (!next->hasFavorites && previous->hasFavorites) {
-          next->hasFavorites = true;
+        const bool hasNewFavoriteResult = next->hasFavorites || next->hasFavoriteQuote ||
+                                          next->favoriteRequestResult;
+        const bool hasPreviousFavoriteResult = previous->hasFavorites || previous->hasFavoriteQuote ||
+                                               previous->favoriteRequestResult;
+        if (!hasNewFavoriteResult && hasPreviousFavoriteResult &&
+            next->configGeneration == previous->configGeneration) {
+          next->hasFavorites = previous->hasFavorites;
+          next->hasFavoriteQuote = previous->hasFavoriteQuote;
+          next->favoriteQuote = previous->favoriteQuote;
+          std::memcpy(next->favoriteName, previous->favoriteName, sizeof(next->favoriteName));
           next->favoriteResultType = previous->favoriteResultType;
           next->favorites = previous->favorites;
           next->favoriteRequestResult = previous->favoriteRequestResult;
-        }
-        if (!next->hasFavoriteQuote && previous->hasFavoriteQuote) {
-          next->hasFavoriteQuote = true;
-          next->favoriteQuote = previous->favoriteQuote;
-          std::memcpy(next->favoriteName, previous->favoriteName, sizeof(next->favoriteName));
-          next->favoriteRequestResult = previous->favoriteRequestResult;
+          next->favoriteGeneration = previous->favoriteGeneration;
         }
         if (!next->hasBoard && previous->hasBoard) {
           next->hasBoard = true;
@@ -1304,7 +1318,6 @@ class App {
       favoritePage_ = favoriteDetailFromBoard_ ? FavoritePage::Closed : FavoritePage::List;
       favoriteViewingRequested_ = false;
       favoriteDetailFromBoard_ = false;
-      boardFavoriteQuotePending_ = false;
       redraw();
       return;
     }
@@ -1360,7 +1373,12 @@ class App {
           if (index >= 0 && index < favorites_.count) {
             const auto& item = favorites_.items[index];
             copyUtf8(favoriteName_, sizeof(favoriteName_), item.name);
-            boardFavoriteQuotePending_ = true;
+            copyUtf8(favoriteTicker_, sizeof(favoriteTicker_), item.ticker);
+            favoriteQuote_ = tab5::Quote{};
+            favoriteQuoteLoading_ = true;
+            favoriteQuoteFailed_ = false;
+            favoriteViewing_ = true;
+            favoritePage_ = FavoritePage::Detail;
             requestFavoriteWork(FavoriteWork::Quote, item.ticker);
           }
         } else {
@@ -1370,7 +1388,6 @@ class App {
             favoriteViewing_ = false;
             favoriteViewingRequested_ = false;
             favoriteDetailFromBoard_ = false;
-            boardFavoriteQuotePending_ = false;
             selection_.choose(symbol, millis());
             page_ = 0;
           }
@@ -1384,7 +1401,6 @@ class App {
           favoriteViewing_ = false;
           favoriteViewingRequested_ = false;
           favoriteDetailFromBoard_ = false;
-          boardFavoriteQuotePending_ = false;
           break;
         case tab5::Hit::Pin:
           if (!favoriteDetailFromBoard_)
@@ -1393,7 +1409,11 @@ class App {
         case tab5::Hit::D5: period_ = 5; break;
         case tab5::Hit::D20: period_ = 20; break;
         case tab5::Hit::D60: period_ = 60; break;
-        case tab5::Hit::Refresh: requestFavoriteWork(FavoriteWork::Quote, favoriteTicker_); break;
+        case tab5::Hit::Refresh:
+          favoriteQuoteLoading_ = true;
+          favoriteQuoteFailed_ = false;
+          requestFavoriteWork(FavoriteWork::Quote, favoriteTicker_);
+          break;
         case tab5::Hit::Page:
           if (favoriteDetailFromBoard_) {
             const int marketPages = std::max(1, tab5::visibleRows(selection_.current(), board_.extraUS).pageCount());
@@ -1411,7 +1431,6 @@ class App {
             favoriteViewing_ = false;
             favoriteViewingRequested_ = false;
             favoriteDetailFromBoard_ = false;
-            boardFavoriteQuotePending_ = false;
           } else {
             requestFavoriteWork(FavoriteWork::Remove, favoriteTicker_);
           }
@@ -1452,8 +1471,15 @@ class App {
           }
         } else {
           favoriteIndex_ = static_cast<uint8_t>(index);
-          requestFavoriteWork(FavoriteWork::Quote, item.ticker);
+          copyUtf8(favoriteTicker_, sizeof(favoriteTicker_), item.ticker);
           copyUtf8(favoriteName_, sizeof(favoriteName_), item.name);
+          favoriteQuote_ = tab5::Quote{};
+          favoriteQuoteLoading_ = true;
+          favoriteQuoteFailed_ = false;
+          favoriteViewing_ = true;
+          favoriteDetailFromBoard_ = false;
+          favoritePage_ = FavoritePage::Detail;
+          requestFavoriteWork(FavoriteWork::Quote, item.ticker);
         }
         redraw();
       }
@@ -1466,7 +1492,11 @@ class App {
     if (lastManualRefresh_ && now - lastManualRefresh_ < 10000)
       return;
     lastManualRefresh_ = now;
-    if (favoriteViewing_) requestFavoriteWork(FavoriteWork::Quote, favoriteTicker_);
+    if (favoriteViewing_) {
+      favoriteQuoteLoading_ = true;
+      favoriteQuoteFailed_ = false;
+      requestFavoriteWork(FavoriteWork::Quote, favoriteTicker_);
+    }
     else refreshRequested_ = true;
   }
 
@@ -1541,28 +1571,37 @@ class App {
     if (configMutex_)
       xSemaphoreTake(configMutex_, portMAX_DELAY);
     if (tickerValue)
-      strlcpy(favoriteTicker_, tickerValue, sizeof(favoriteTicker_));
+      strlcpy(favoriteRequestTicker_, tickerValue, sizeof(favoriteRequestTicker_));
     if (work == FavoriteWork::Search)
       strlcpy(favoriteRequestQuery_, favoriteQuery_, sizeof(favoriteRequestQuery_));
+    favoriteRequestGeneration_.fetch_add(1);
+    favoriteWorkRequested_ = work;
     if (configMutex_)
       xSemaphoreGive(configMutex_);
     favoriteWork_ = work;
-    favoriteWorkRequested_ = work;
+    if (work == FavoriteWork::Quote)
+      favoriteViewingRequested_ = true;
     refreshRequested_ = true;
   }
 
   void performFavoriteWork(const DeviceConfig& config, NetworkMessage& message,
                            uint8_t* response, uint32_t generation, bool replay,
                            uint32_t& doNotSendBefore) {
-    const FavoriteWork work = favoriteWorkRequested_.exchange(FavoriteWork::None);
-    if (work == FavoriteWork::None)
-      return;
+    FavoriteWork work = FavoriteWork::None;
     char tickerValue[32]{};
     char query[24]{};
+    uint32_t favoriteGeneration = 0;
     if (configMutex_)
       xSemaphoreTake(configMutex_, portMAX_DELAY);
-    strlcpy(tickerValue, favoriteTicker_, sizeof(tickerValue));
+    work = favoriteWorkRequested_.exchange(FavoriteWork::None);
+    if (work == FavoriteWork::None) {
+      if (configMutex_)
+        xSemaphoreGive(configMutex_);
+      return;
+    }
+    strlcpy(tickerValue, favoriteRequestTicker_, sizeof(tickerValue));
     strlcpy(query, favoriteRequestQuery_, sizeof(query));
+    favoriteGeneration = favoriteRequestGeneration_.load();
     if (configMutex_)
       xSemaphoreGive(configMutex_);
 
@@ -1603,6 +1642,7 @@ class App {
     }
     auto result = fetchApi(config, path, method, response, 32768);
     message.configGeneration = generation;
+    message.favoriteGeneration = favoriteGeneration;
     message.hasFavorites = false;
     message.hasFavoriteQuote = false;
     message.retryAfter = 0;
@@ -1803,9 +1843,10 @@ class App {
         vTaskDelay(pdMS_TO_TICKS(100));
       }
       refreshRequested_ = false;
-      if (favoriteViewingRequested_ && favoriteWorkRequested_ == FavoriteWork::None) {
-        favoriteWorkRequested_ = FavoriteWork::Quote;
-        refreshRequested_ = true;
+      if (favoriteViewingRequested_) {
+        FavoriteWork expected = FavoriteWork::None;
+        if (favoriteWorkRequested_.compare_exchange_strong(expected, FavoriteWork::Quote))
+          refreshRequested_ = true;
       }
     }
     heap_caps_free(response);
@@ -2023,10 +2064,7 @@ class App {
         period_ = 60;
         break;
       case tab5::Hit::Refresh:
-        if (favoriteViewing_)
-          requestFavoriteWork(FavoriteWork::Quote, favoriteTicker_);
-        else
-          requestRefresh(now);
+        requestRefresh(now);
         break;
       case tab5::Hit::Favorites:
         favoritePage_ = FavoritePage::List;
@@ -2058,8 +2096,13 @@ class App {
             const auto& item = favorites_.items[index];
             favoriteViewing_ = false;
             favoriteDetailFromBoard_ = true;
-            boardFavoriteQuotePending_ = true;
+            copyUtf8(favoriteTicker_, sizeof(favoriteTicker_), item.ticker);
             copyUtf8(favoriteName_, sizeof(favoriteName_), item.name);
+            favoriteQuote_ = tab5::Quote{};
+            favoriteQuoteLoading_ = true;
+            favoriteQuoteFailed_ = false;
+            favoriteViewing_ = true;
+            favoritePage_ = FavoritePage::Detail;
             requestFavoriteWork(FavoriteWork::Quote, item.ticker);
           }
         } else {
@@ -2323,13 +2366,15 @@ class App {
             }
           }
           const auto favoriteResult = static_cast<FavoriteWork>(message->favoriteResultType);
+          const bool favoriteResponseCurrent =
+              message->favoriteGeneration == favoriteRequestGeneration_.load();
           const bool favoritesRequestStillVisible =
               favoriteResult == FavoriteWork::BackgroundList ||
               (favoriteResult == FavoriteWork::List && favoritePage_ == FavoritePage::List) ||
               ((favoriteResult == FavoriteWork::Add || favoriteResult == FavoriteWork::Search) &&
                favoritePage_ == FavoritePage::Results) ||
               (favoriteResult == FavoriteWork::Remove && favoritePage_ == FavoritePage::Detail);
-          if (message->hasFavorites && favoritesRequestStillVisible) {
+          if (favoriteResponseCurrent && message->hasFavorites && favoritesRequestStillVisible) {
             if (favoriteResult == FavoriteWork::BackgroundList ||
                 message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::List) ||
                 message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::Add) ||
@@ -2361,26 +2406,28 @@ class App {
           }
           const bool quoteMatchesSelection =
               std::strcmp(message->favoriteQuote.ticker, favoriteTicker_) == 0;
-          const bool pendingBoardFavoriteQuote = boardFavoriteQuotePending_ &&
-              favoritePage_ == FavoritePage::Closed && favoriteDetailFromBoard_ && quoteMatchesSelection;
-          if (message->hasFavoriteQuote && quoteMatchesSelection &&
-              (pendingBoardFavoriteQuote || favoritePage_ == FavoritePage::List ||
-               favoritePage_ == FavoritePage::Detail)) {
+          if (favoriteResponseCurrent && message->hasFavoriteQuote && quoteMatchesSelection &&
+              favoritePage_ == FavoritePage::Detail && favoriteViewing_) {
             favoriteQuote_ = message->favoriteQuote;
             copyUtf8(favoriteName_, sizeof(favoriteName_), message->favoriteName);
+            favoriteQuoteLoading_ = false;
+            favoriteQuoteFailed_ = false;
             favoriteViewing_ = true;
             favoriteViewingRequested_ = true;
             favoritePage_ = FavoritePage::Detail;
-            boardFavoriteQuotePending_ = false;
             favoriteWork_ = FavoriteWork::None;
             repaint = true;
           }
-          if (message->favoriteRequestResult) {
-            favoriteWork_ = FavoriteWork::None;
+          if (favoriteResponseCurrent && favoriteResult == FavoriteWork::Quote &&
+              message->favoriteRequestResult && !message->hasFavoriteQuote &&
+              favoritePage_ == FavoritePage::Detail && favoriteViewing_ &&
+              std::strcmp(favoriteRequestTicker_, favoriteTicker_) == 0) {
+            favoriteQuoteLoading_ = false;
+            favoriteQuoteFailed_ = true;
             repaint = true;
-          } else if (favoriteResult == FavoriteWork::Quote && boardFavoriteQuotePending_) {
-            boardFavoriteQuotePending_ = false;
-            favoriteDetailFromBoard_ = false;
+          }
+          if (favoriteResponseCurrent && message->favoriteRequestResult) {
+            favoriteWork_ = FavoriteWork::None;
             repaint = true;
           }
         }
