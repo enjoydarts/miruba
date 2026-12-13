@@ -29,13 +29,17 @@
 #endif
 
 namespace miruba {
-constexpr uint16_t bg = 0x08CB;
-constexpr uint16_t panel = 0x1227;
-constexpr uint16_t white = 0xEF7F;
-constexpr uint16_t muted = 0xA596;
-constexpr uint16_t green = 0x66F6;
-constexpr uint16_t red = 0xF47F;
-constexpr uint16_t amber = 0xF65C;
+constexpr uint16_t bg = 0x08A4;       // #091523
+constexpr uint16_t panel = 0x1107;    // #122338
+constexpr uint16_t white = 0xF7BF;    // #F0F5FF
+constexpr uint16_t muted = 0xA5B9;    // #A4B6CC
+constexpr uint16_t green = 0x6736;    // #64E4B6
+constexpr uint16_t red = 0xFC8F;      // #FF907F
+constexpr uint16_t amber = 0xFE2E;    // #F9C775
+constexpr uint16_t blue = 0x8E7F;     // #89CDFF
+constexpr uint16_t line = 0x2A0B;     // #2B425B
+constexpr uint16_t control = 0x1989;  // #1D334A
+constexpr uint16_t selectedControl = 0xBEFE; // #B9DCF7
 
 struct NetworkMessage {
   bool hasBoard = false;
@@ -120,6 +124,29 @@ class App {
                                   "NASDAQ 100", "NYSE FANG+"};
     return names[static_cast<unsigned>(s)];
   }
+  static const char* displayName(tab5::Symbol s) {
+    static const char* names[] = {"日経平均", "TOPIX", "S&P 500", "NASDAQ総合", "SOX", "VIX",
+                                  "USD / JPY", "ダウ平均", "NASDAQ 100", "NYSE FANG+"};
+    return names[static_cast<unsigned>(s)];
+  }
+  static const char* ticker(tab5::Symbol s) {
+    static const char* names[] = {"N225", "TOPIX", "GSPC", "IXIC", "SOX", "VIX", "USD/JPY",
+                                  "DJI", "NDX", "NYSE FANG+"};
+    return names[static_cast<unsigned>(s)];
+  }
+  static const char* phaseLabel(tab5::SessionPhase p) {
+    switch (p) {
+      case tab5::SessionPhase::Pre: return "開始前";
+      case tab5::SessionPhase::Open: return "取引中";
+      case tab5::SessionPhase::Break: return "昼休み";
+      case tab5::SessionPhase::Post: return "終了";
+      case tab5::SessionPhase::Closed: return "休場";
+      default: return "状態不明";
+    }
+  }
+  static uint16_t changeColor(const tab5::Quote* q) {
+    return q && q->hasChange ? (q->changeBp >= 0 ? green : red) : white;
+  }
   static void priceText(int64_t price, char* out, size_t size) {
     const int64_t whole = price / 10000;
     const unsigned fraction = unsigned((price % 10000) / 100);
@@ -156,34 +183,13 @@ class App {
     gmtime_r(&local, &parts);
     snprintf(out, size, "%02d:%02d", parts.tm_hour, parts.tm_min);
   }
-  static const char* phaseName(tab5::SessionPhase phase) {
-    switch (phase) {
-      case tab5::SessionPhase::Pre:
-        return "PRE";
-      case tab5::SessionPhase::Open:
-        return "OPEN";
-      case tab5::SessionPhase::Break:
-        return "BREAK";
-      case tab5::SessionPhase::Post:
-        return "POST";
-      case tab5::SessionPhase::Closed:
-        return "CLOSED";
-      default:
-        return "UNKNOWN";
-    }
-  }
   static const char* eventName(tab5::SessionEvent event) {
     switch (event) {
-      case tab5::SessionEvent::Open:
-        return "open";
-      case tab5::SessionEvent::Break:
-        return "break";
-      case tab5::SessionEvent::Resume:
-        return "resume";
-      case tab5::SessionEvent::Close:
-        return "close";
-      default:
-        return "";
+      case tab5::SessionEvent::Open: return "開始";
+      case tab5::SessionEvent::Break: return "昼休み";
+      case tab5::SessionEvent::Resume: return "再開";
+      case tab5::SessionEvent::Close: return "終了";
+      default: return "";
     }
   }
   static void onTimeSynchronized(timeval* now) {
@@ -195,18 +201,33 @@ class App {
       return false;
     return getLocalTime(&local, 0);
   }
-  void sessionText(const char* market, const tab5::Session& session, char* out, size_t size) {
-    snprintf(out, size, "%s %02d/%02d/%02d %s", market, int((session.day / 10000) % 100),
-             int((session.day / 100) % 100), int(session.day % 100), phaseName(session.phase));
-  }
-  void sessionNextText(const tab5::Session& session, char* out, size_t size) {
-    if (session.nextEvent == tab5::SessionEvent::Unknown || session.nextAt == 0) {
-      snprintf(out, size, "calendar unknown");
+  static void quoteTimeText(const tab5::Quote& quote, char* out, size_t size) {
+    if (!quote.hasPrice || !quote.hasDay) {
+      snprintf(out, size, "取得待ち");
       return;
     }
-    char next[12];
-    epochText(session.nextAt, next, sizeof(next));
-    snprintf(out, size, "%s %s", eventName(session.nextEvent), next);
+    const int month = (quote.day / 100) % 100;
+    const int day = quote.day % 100;
+    const char* stale = quote.quality == 1 ? "  更新停止" : "";
+    if (quote.hasAsOf) {
+      char observed[12];
+      epochText(quote.asOf, observed, sizeof(observed));
+      snprintf(out, size, "%02d/%02d %s 遅延%s", month, day, observed, stale);
+    } else {
+      snprintf(out, size, "%02d/%02d 終値%s", month, day, stale);
+    }
+  }
+
+  // Fit text to its column while always restoring the scale for subsequent drawing.
+  static int drawFitted(const char* text, int x, int y, int width, float preferred = 1.0f) {
+    auto& d = M5.Display;
+    d.setTextSize(1);
+    const int measured = d.textWidth(text);
+    const float scale = std::min(preferred, float(width) / std::max(1, measured));
+    d.setTextSize(scale);
+    const int advance = d.drawString(text, x, y);
+    d.setTextSize(1);
+    return advance;
   }
   bool loadConfig() {
     const auto loaded = configStore_.load(config_);
@@ -269,76 +290,99 @@ class App {
       xSemaphoreGive(configMutex_);
     return generation;
   }
+  void drawMarketStatus(const char* market, const tab5::Session& session, int x, int width) {
+    auto& d = M5.Display;
+    char label[56], next[12];
+    d.setTextDatum(0);
+    d.setFont(&fonts::lgfxJapanGothic_24);
+    d.setTextColor(session.phase == tab5::SessionPhase::Open ? green : muted, bg);
+    snprintf(label, sizeof(label), "%s  %s", market, phaseLabel(session.phase));
+    drawFitted(label, x, 15, width);
+    if (session.nextEvent != tab5::SessionEvent::Unknown && session.nextAt > 0) {
+      epochText(session.nextAt, next, sizeof(next));
+      snprintf(label, sizeof(label), "%s %s", next, eventName(session.nextEvent));
+      d.setFont(&fonts::lgfxJapanGothic_20);
+      d.setTextColor(muted, bg);
+      drawFitted(label, x, 49, width);
+    }
+  }
   void drawHeader() {
     auto& d = M5.Display;
-    d.fillRect(0, 0, 1280, 80, bg);
+    d.fillRect(0, 0, 888, 80, bg);
     d.setTextDatum(0);
-    d.setTextColor(white, bg);
-    d.setFont(&fonts::lgfxJapanGothic_24);
     struct tm local{};
-    if (board_.valid && board_.replay) {
-      time_t demoJst = static_cast<time_t>(board_.generatedAt + 9 * 3600);
-      gmtime_r(&demoJst, &local);
-      char clock[28];
-      snprintf(clock, sizeof(clock), "%02d:%02d:%02d JST", local.tm_hour, local.tm_min, local.tm_sec);
-      d.drawString(clock, 24, 22);
-    } else if (synchronizedTime(local)) {
-      char clock[24];
-      snprintf(clock, sizeof(clock), "%02d:%02d:%02d JST", local.tm_hour, local.tm_min, local.tm_sec);
-      d.drawString(clock, 24, 22);
-    } else
-      d.drawString("NTP 同期待ち", 24, 22);
-    d.setTextColor(board_.replay ? amber : muted, bg);
-    d.drawString(board_.replay ? "DEMO" : status_, 250, 22);
-    d.setFont(&fonts::lgfxJapanGothic_12);
-    char jp[80], us[80], jpNext[32], usNext[32];
-    sessionText("JP", board_.jp, jp, sizeof(jp));
-    sessionText("US", board_.us, us, sizeof(us));
-    sessionNextText(board_.jp, jpNext, sizeof(jpNext));
-    sessionNextText(board_.us, usNext, sizeof(usNext));
-    d.setTextColor(muted, bg);
-    d.drawString(jp, 490, 10);
-    d.drawString(jpNext, 490, 45);
-    d.drawString(us, 675, 10);
-    d.drawString(usNext, 675, 45);
+    const bool replay = board_.valid && board_.replay;
+    bool clockReady = false;
+    if (replay) {
+      const time_t demoJst = static_cast<time_t>(board_.generatedAt + 9 * 3600);
+      clockReady = gmtime_r(&demoJst, &local) != nullptr;
+    } else {
+      clockReady = synchronizedTime(local);
+    }
+    if (clockReady) {
+      char clock[20];
+      snprintf(clock, sizeof(clock), "%02d:%02d:%02d", local.tm_hour, local.tm_min, local.tm_sec);
+      d.setTextColor(white, bg);
+      d.setFont(&fonts::lgfxJapanGothic_40);
+      drawFitted(clock, 24, 15, 166);
+      d.setFont(&fonts::lgfxJapanGothic_20);
+      d.setTextColor(muted, bg);
+      d.drawString("JST", 198, 30);
+    } else {
+      d.setFont(&fonts::lgfxJapanGothic_20);
+      d.setTextColor(muted, bg);
+      d.drawString("NTP 同期待ち", 24, 25);
+    }
+
+    d.fillRoundRect(248, 20, 120, 38, 8, replay ? amber : control);
+    d.setTextDatum(4);
+    d.setFont(&fonts::lgfxJapanGothic_20);
+    d.setTextColor(replay ? bg : white, replay ? amber : control);
+    drawFitted(replay ? "DEMO" : status_, 308, 39, 110);
+    if (replay && std::strcmp(status_, "ONLINE") != 0) {
+      d.setFont(&fonts::lgfxJapanGothic_16);
+      d.setTextColor(amber, bg);
+      drawFitted("更新停止", 308, 68, 110);
+    }
+    drawMarketStatus("東京", board_.jp, 389, 174);
+    drawMarketStatus("米国", board_.us, 576, 290);
     drawFX();
   }
   void drawFX() {
     auto& d = M5.Display;
-    d.fillRect(888, 0, 368, 80, bg);
+    constexpr uint16_t card = 0x1106; // #102337
+    d.fillRoundRect(888, 0, 368, 80, 10, card);
     d.setTextDatum(0);
-    d.setFont(&fonts::lgfxJapanGothic_16);
-    d.setTextColor(muted, bg);
-    d.drawString("USD / JPY", 900, 8);
-    int i = board_.quoteIndex(tab5::Symbol::USDJPY);
-    if (i < 0 || !board_.quotes[i].hasPrice) {
-      d.setTextColor(white, bg);
-      d.drawString("—", 900, 34);
+    d.setFont(&fonts::lgfxJapanGothic_20);
+    d.setTextColor(muted, card);
+    d.drawString("USD/JPY", 908, 10);
+
+    const int index = board_.quoteIndex(tab5::Symbol::USDJPY);
+    if (index < 0 || !board_.quotes[index].hasPrice) {
+      d.setTextColor(muted, card);
+      d.drawString("取得待ち", 908, 49);
       return;
     }
-    char value[32];
-    priceText(board_.quotes[i].price, value, sizeof(value));
-    d.setTextColor(white, bg);
-    d.drawString(value, 900, 34);
-    if (board_.quotes[i].hasChange) {
-      char change[24];
-      snprintf(change, sizeof(change), "%+.2f%%", board_.quotes[i].changeBp / 100.0);
-      d.setTextColor(board_.quotes[i].changeBp >= 0 ? green : red, bg);
-      d.drawString(change, 1080, 38);
+    const auto& q = board_.quotes[index];
+    char value[32], info[64];
+    priceText(q.price, value, sizeof(value));
+    quoteTimeText(q, info, sizeof(info));
+
+    d.setTextDatum(2);
+    d.setFont(&fonts::lgfxJapanGothic_32);
+    d.setTextColor(white, card);
+    drawFitted(value, 1107, 18, 111);
+    if (q.hasChange) {
+      char change[20];
+      snprintf(change, sizeof(change), "%+.2f%%", q.changeBp / 100.0);
+      d.setFont(&fonts::lgfxJapanGothic_24);
+      d.setTextColor(changeColor(&q), card);
+      drawFitted(change, 1234, 21, 115, 1.08f);
     }
-    char fxInfo[48], fxDay[16];
-    dayText(board_.quotes[i].day, fxDay, sizeof(fxDay));
-    if (board_.quotes[i].asOf > 0) {
-      char observed[12];
-      epochText(board_.quotes[i].asOf, observed, sizeof(observed));
-      snprintf(fxInfo, sizeof(fxInfo), "%s  %s%s", fxDay, observed,
-               board_.quotes[i].quality == 1 ? "  STALE" : "");
-    } else {
-      snprintf(fxInfo, sizeof(fxInfo), "%s%s", fxDay, board_.quotes[i].quality == 1 ? "  STALE" : "");
-    }
-    d.setFont(&fonts::lgfxJapanGothic_12);
-    d.setTextColor(board_.quotes[i].quality == 1 ? amber : muted, bg);
-    d.drawString(fxInfo, 900, 62);
+    d.setTextDatum(0);
+    d.setFont(&fonts::lgfxJapanGothic_20);
+    d.setTextColor(q.quality == 1 ? amber : muted, card);
+    drawFitted(info, 908, 52, 326);
   }
   const tab5::Quote* currentQuote() const {
     int i = board_.quoteIndex(selection_.current());
@@ -346,164 +390,198 @@ class App {
   }
   void drawMain() {
     auto& d = M5.Display;
-    d.fillRoundRect(24, 96, 704, 520, 14, panel);
+    d.fillRoundRect(24, 96, 704, 520, 20, panel);
     d.setTextDatum(0);
     d.setTextColor(white, panel);
     d.setFont(&fonts::lgfxJapanGothic_40);
-    d.drawString(name(selection_.current()), 52, 122);
-    if (selection_.mode() == tab5::Mode::Pin) {
-      d.fillRoundRect(540, 108, 172, 64, 10, amber);
-      d.setTextColor(bg, amber);
-      d.setFont(&fonts::lgfxJapanGothic_20);
-      d.drawString("固定解除", 558, 126);
-    } else {
-      d.drawRoundRect(540, 108, 172, 64, 10, muted);
-      d.setTextColor(white, panel);
-      d.setFont(&fonts::lgfxJapanGothic_20);
-      d.drawString("固定", 584, 126);
-    }
+    const auto symbol = selection_.current();
+    const int nameWidth = drawFitted(displayName(symbol), 52, 107, 355);
+    const int tickerX = std::max(240, 52 + nameWidth + 16);
+    d.setFont(&fonts::lgfxJapanGothic_20);
+    d.setTextColor(muted, panel);
+    drawFitted(ticker(symbol), tickerX, 124, 526 - tickerX);
+
+    const bool pinned = selection_.mode() == tab5::Mode::Pin;
+    const uint16_t pinColor = pinned ? amber : control;
+    d.fillRoundRect(tab5::pin.x, tab5::pin.y, tab5::pin.w, tab5::pin.h, 12, pinColor);
+    d.setTextColor(pinned ? bg : white, pinColor);
+    d.setFont(&fonts::lgfxJapanGothic_24);
+    d.setTextDatum(4);
+    d.drawString(pinned ? "固定解除" : "固定", 626, 140);
+
     const auto* q = currentQuote();
     char value[40];
     if (q && q->hasPrice)
       priceText(q->price, value, sizeof(value));
     else
       strcpy(value, "—");
-    d.setTextFont(7);
-    d.setTextSize(1);
-    d.setTextColor(q && q->hasChange ? (q->changeBp >= 0 ? green : red) : white, panel);
-    d.drawString(value, 52, 215);
-    d.setTextFont(1);
+    d.setTextDatum(0);
+    d.setFont(&fonts::lgfxJapanGothic_40);
+    d.setTextColor(q && q->hasPrice ? white : muted, panel);
+    drawFitted(value, 48, 164, 652, 2.6f);
+
     if (q && q->hasChange) {
-      char change[64];
-      snprintf(change, sizeof(change), "%+.2f%%   %+.4f", q->changeBp / 100.0,
-               (q->price - q->previous) / 10000.0);
-      d.setFont(&fonts::lgfxJapanGothic_24);
-      d.drawString(change, 52, 310);
+      char pct[20];
+      snprintf(pct, sizeof(pct), "%+.2f%%", q->changeBp / 100.0);
+      d.setFont(&fonts::lgfxJapanGothic_32);
+      d.setTextColor(changeColor(q), panel);
+      int pctX = 54;
+      if (q->hasPrevious) {
+        const int64_t delta = q->price - q->previous;
+        char absolute[28], signedDelta[32];
+        priceText(delta < 0 ? -delta : delta, absolute, sizeof(absolute));
+        snprintf(signedDelta, sizeof(signedDelta), "%c%s", delta < 0 ? '-' : '+', absolute);
+        pctX += drawFitted(signedDelta, 54, 285, 190, 1.18f) + 16;
+      }
+      drawFitted(pct, pctX, 285, 375 - pctX, 1.18f);
     }
-    d.setFont(&fonts::lgfxJapanGothic_16);
-    d.setTextColor(muted, panel);
+
+    d.fillRect(52, 353, 648, 1, line);
     if (q) {
-      char day[16], observed[12], fetched[12], line[128];
-      dayText(q->day, day, sizeof(day));
-      epochText(q->asOf, observed, sizeof(observed));
-      epochText(q->fetchedAt, fetched, sizeof(fetched));
-      snprintf(line, sizeof(line), "%s  %s%s", q->kind == 0 ? "確定日足" : "遅延値", day,
-               q->quality == 1 ? "  STALE" : "");
+      char priceTime[64];
+      quoteTimeText(*q, priceTime, sizeof(priceTime));
+      d.setTextDatum(2);
+      d.setFont(&fonts::lgfxJapanGothic_20);
       d.setTextColor(q->quality == 1 ? amber : muted, panel);
-      d.drawString(line, 52, 360);
-      snprintf(line, sizeof(line), "%s  観測 %s JST  受信 %s JST",
-               q->source == 2   ? "fixture"
-               : q->source == 0 ? "eodhd"
-               : q->source == 1 ? "jquants"
-                                : "none",
-               observed, fetched);
-      d.drawString(line, 52, 385);
+      drawFitted(priceTime, 700, 295, 303);
+      if (q->hasPrevious) {
+        char prior[32], priorLine[64];
+        priceText(q->previous, prior, sizeof(prior));
+        snprintf(priorLine, sizeof(priorLine), "前日終値  %s", prior);
+        d.setTextColor(white, panel);
+        drawFitted(priorLine, 700, 364, 385);
+      }
     }
     drawChart(q);
   }
+
   void drawChart(const tab5::Quote* q) {
     auto& d = M5.Display;
-    constexpr int x = 52, y = 412, w = 648, h = 162;
-    d.fillRect(x, y, w, h, panel);
-    if (!q || !q->seriesCount) {
-      d.setFont(&fonts::lgfxJapanGothic_16);
-      d.setTextColor(muted, panel);
-      d.drawString("確定日足なし", x, y + 66);
+    constexpr int x = 60, y = 419, width = 628, height = 132;
+    constexpr uint16_t fill = 0x196D;
+    d.setTextDatum(0);
+    d.setFont(&fonts::lgfxJapanGothic_20);
+    d.setTextColor(muted, panel);
+    if (!q || q->seriesCount == 0) {
+      d.drawString("確定日足なし", 52, 364);
       return;
     }
-    unsigned count = q->seriesCount;
-    if (count > unsigned(period_))
-      count = unsigned(period_);
-    unsigned start = q->seriesCount - count;
+    const unsigned count = std::min<unsigned>(q->seriesCount, unsigned(period_));
+    const unsigned start = q->seriesCount - count;
+    char label[40];
+    snprintf(label, sizeof(label), "確定日足   %u日", count);
+    d.drawString(label, 52, 364);
     int64_t low = q->series[start].close, high = low;
     for (unsigned i = start + 1; i < q->seriesCount; ++i) {
       low = std::min(low, q->series[i].close);
       high = std::max(high, q->series[i].close);
     }
-    int64_t pad = (high - low) / 10;
-    if (!pad)
-      pad = std::max<int64_t>(1, high / 1000);
-    low -= pad;
-    high += pad;
-    if (count == 1) {
-      d.fillCircle(x + w / 2, y + h / 2, 4, green);
-      return;
-    }
+    const int64_t padding = std::max<int64_t>(1, (high - low) / 10);
+    low -= padding;
+    high += padding;
+    const auto pointX = [count](unsigned i) {
+      return count == 1 ? x + width / 2 : x + int(i * width / (count - 1));
+    };
+    const auto pointY = [q, start, low, high](unsigned i) {
+      return y + height - int((q->series[start + i].close - low) * height / (high - low));
+    };
     for (unsigned i = 1; i < count; ++i) {
-      int x1 = x + int((i - 1) * uint64_t(w - 12) / (count - 1)) + 6,
-          x2 = x + int(i * uint64_t(w - 12) / (count - 1)) + 6;
-      int y1 = y + h - 8 - int((q->series[start + i - 1].close - low) * uint64_t(h - 16) / (high - low));
-      int y2 = y + h - 8 - int((q->series[start + i].close - low) * uint64_t(h - 16) / (high - low));
-      d.drawLine(x1, y1, x2, y2, green);
+      const int x1 = pointX(i - 1), x2 = pointX(i);
+      const int y1 = pointY(i - 1), y2 = pointY(i);
+      d.fillTriangle(x1, y1, x2, y2, x2, y + height, fill);
+      d.fillTriangle(x1, y1, x2, y + height, x1, y + height, fill);
     }
-  }
-  void drawRows() {
-    auto& d = M5.Display;
-    tab5::Rows rows = tab5::visibleRows(selection_.current(), board_.extraUS);
-    for (int line = 0; line < 5; ++line) {
-      auto r = tab5::row(line);
-      d.fillRoundRect(r.x, r.y, r.w, r.h, 10, panel);
-      tab5::Symbol sym;
-      if (!rows.at(page_, line, sym))
-        continue;
-      int i = board_.quoteIndex(sym);
-      if (i < 0)
-        continue;
-      const auto& q = board_.quotes[i];
-      d.setTextDatum(0);
-      d.setTextFont(2);
-      d.setTextColor(white, panel);
-      d.drawString(name(sym), r.x + 18, r.y + 12);
-      char date[16], observed[12], detail[48];
-      dayText(q.day, date, sizeof(date));
-      epochText(q.asOf, observed, sizeof(observed));
-      snprintf(detail, sizeof(detail), "%s %s%s", q.kind == 0 ? "EOD" : "DELAYED", date,
-               q.quality == 1 ? "  STALE" : "");
-      d.setTextColor(q.quality == 1 ? amber : muted, panel);
-      d.drawString(detail, r.x + 18, r.y + 55);
-      if (q.hasPrice) {
-        char val[40];
-        priceText(q.price, val, sizeof(val));
-        d.setTextDatum(2);
-        d.setTextColor(q.hasChange ? (q.changeBp >= 0 ? green : red) : white, panel);
-        d.drawString(val, r.x + r.w - 16, r.y + 15);
-        if (q.asOf > 0) {
-          char time[24];
-          snprintf(time, sizeof(time), "観測 %s JST", observed);
-          d.setTextFont(1);
-          d.setTextColor(muted, panel);
-          d.drawString(time, r.x + r.w - 16, r.y + 62);
-        }
+    for (int grid = 0; grid < 3; ++grid) {
+      const int gridY = y + grid * height / 2;
+      for (int left = x; left < x + width; left += 10)
+        d.drawFastHLine(left, gridY, std::min(4, x + width - left), line);
+    }
+    for (unsigned i = 0; i < count; ++i) {
+      const int px = pointX(i), py = pointY(i);
+      if (i > 0)
+        d.drawWideLine(pointX(i - 1), pointY(i - 1), px, py, 1.8f, blue);
+      if (count <= 6) {
+        d.fillCircle(px, py, 5, blue);
+        d.fillCircle(px, py, 3, panel);
+      }
+      if (count <= 6 || i == 0 || i == count / 2 || i == count - 1) {
+        const int32_t day = q->series[start + i].day;
+        char date[8];
+        snprintf(date, sizeof(date), "%02d/%02d", int((day / 100) % 100), int(day % 100));
+        d.setTextDatum(4);
+        d.setFont(&fonts::lgfxJapanGothic_20);
+        d.setTextColor(muted, panel);
+        d.drawString(date, px, 579);
       }
     }
   }
+
+  void drawRows() {
+    auto& d = M5.Display;
+    const auto rows = tab5::visibleRows(selection_.current(), board_.extraUS);
+    for (int row = 0; row < 5; ++row) {
+      const auto rect = tab5::row(row);
+      d.fillRoundRect(rect.x, rect.y, rect.w, rect.h, 14, panel);
+      tab5::Symbol symbol;
+      if (!rows.at(page_, row, symbol))
+        continue;
+      const int index = board_.quoteIndex(symbol);
+      if (index < 0)
+        continue;
+
+      const auto& q = board_.quotes[index];
+      d.setTextDatum(0);
+      d.setTextColor(white, panel);
+      d.setFont(&fonts::lgfxJapanGothic_24);
+      drawFitted(displayName(symbol), rect.x + 20, rect.y + 13, 180);
+
+      char info[64];
+      quoteTimeText(q, info, sizeof(info));
+      d.setFont(&fonts::lgfxJapanGothic_20);
+      d.setTextColor(q.quality == 1 ? amber : muted, panel);
+      drawFitted(info, rect.x + 20, rect.y + 57, rect.w - 40);
+
+      d.setTextDatum(2);
+      d.setFont(&fonts::lgfxJapanGothic_32);
+      d.setTextColor(white, panel);
+      char price[40];
+      if (q.hasPrice)
+        priceText(q.price, price, sizeof(price));
+      else
+        strcpy(price, "—");
+      const int priceEnd = q.hasChange ? rect.x + rect.w - 154 : rect.x + rect.w - 19;
+      drawFitted(price, priceEnd, rect.y + 18, priceEnd - (rect.x + 205));
+      if (q.hasChange) {
+        char change[20];
+        snprintf(change, sizeof(change), "%+.2f%%", q.changeBp / 100.0);
+        d.setFont(&fonts::lgfxJapanGothic_24);
+        d.setTextColor(changeColor(&q), panel);
+        drawFitted(change, rect.x + rect.w - 19, rect.y + 23, 124, 1.08f);
+      }
+    }
+  }
+
   void drawControls() {
     auto& d = M5.Display;
-    const int y = 640;
     d.setTextDatum(4);
-    d.setFont(&fonts::lgfxJapanGothic_16);
-    tab5::Rect rects[] = {tab5::automatic, tab5::period5, tab5::period20,  tab5::period60,
-                          tab5::refresh,   tab5::pages,   tab5::diagnostic};
-    const char* labels[] = {selection_.mode() == tab5::Mode::Auto ? "Auto" : "自動へ",
-                            "5日",
-                            "20日",
-                            "60日",
-                            "再取得",
-                            "ページ",
-                            "端末情報"};
-    for (int i = 0; i < 7; ++i) {
-      auto r = rects[i];
-      d.drawRoundRect(r.x, y, r.w, r.h, 9, muted);
-      d.setTextColor(white, bg);
-      d.drawString(labels[i], r.x + r.w / 2, y + 32);
-    }
-    if (selection_.mode() == tab5::Mode::Peek) {
-      uint32_t elapsed = millis();
-      uint32_t remain = elapsed >= 60000 ? 0 : 60 - elapsed / 1000;
-      char remaining[12];
-      snprintf(remaining, sizeof(remaining), "%lus", static_cast<unsigned long>(remain));
-      d.setTextDatum(0);
-      d.drawString(remaining, 74, 620);
+    d.setFont(&fonts::lgfxJapanGothic_24);
+    const tab5::Rect rects[] = {tab5::automatic, tab5::period5, tab5::period20, tab5::period60,
+                              tab5::refresh, tab5::pages, tab5::diagnostic};
+    const auto rows = tab5::visibleRows(selection_.current(), board_.extraUS);
+    char pageLabel[26], peekLabel[24];
+    snprintf(pageLabel, sizeof(pageLabel), "比較   %d / %d", page_ + 1, std::max(1, rows.pageCount()));
+    const auto seconds = (selection_.peekRemainingMs(millis()) + 999u) / 1000u;
+    snprintf(peekLabel, sizeof(peekLabel), "自動へ %lu秒", static_cast<unsigned long>(seconds));
+    const char* labels[] = {selection_.mode() == tab5::Mode::Peek ? peekLabel : "自動", "5日",
+                            "20日", "60日", "再取得", pageLabel, "端末情報"};
+    const bool active[] = {selection_.mode() == tab5::Mode::Auto, period_ == 5, period_ == 20,
+                           period_ == 60, false, false, false};
+    for (size_t i = 0; i < sizeof(rects) / sizeof(rects[0]); ++i) {
+      const auto rect = rects[i];
+      const uint16_t fill = active[i] ? selectedControl : control;
+      d.fillRoundRect(rect.x, rect.y, rect.w, rect.h, 12, fill);
+      d.setTextColor(active[i] ? bg : white, fill);
+      drawFitted(labels[i], rect.x + rect.w / 2, rect.y + rect.h / 2, rect.w - 20);
     }
   }
   void drawSetup() {
@@ -1510,7 +1588,13 @@ class App {
           redraw();
       }
     }
+    const bool wasPeek = selection_.mode() == tab5::Mode::Peek;
     selection_.tick(now);
+    if (wasPeek && selection_.mode() != tab5::Mode::Peek) {
+      page_ = 0;
+      if (configured_ && !diagnostic_ && wifiSettings_.page == WifiSettings::Page::Closed)
+        redraw();
+    }
     if (now - lastClock_ >= 1000) {
       lastClock_ = now;
       if (wifiSettings_.page != WifiSettings::Page::Closed)
@@ -1519,8 +1603,11 @@ class App {
         drawSetupStatus();
       else if (diagnostic_)
         drawDiagnostic();
-      else
+      else {
         drawHeader();
+        if (selection_.mode() == tab5::Mode::Peek)
+          drawControls();
+      }
     }
   }
 };

@@ -11,6 +11,10 @@ class Selection {
 public:
   Symbol current() const {return shown_;}
   Mode mode() const {return mode_;}
+  uint32_t peekRemainingMs(uint32_t now) const {
+    const uint32_t elapsed = now - touched_;
+    return mode_ == Mode::Peek && elapsed < 60000u ? 60000u - elapsed : 0;
+  }
   void market(Symbol f) { automatic_=f; if(mode_==Mode::Auto) shown_=f; }
   void choose(Symbol s, uint32_t now) {
     shown_=s; touched_=now; if(mode_!=Mode::Pin) mode_=Mode::Peek;
