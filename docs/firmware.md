@@ -65,11 +65,21 @@ After the probe checks, repeat the upload command with `SKETCH=MirubaTab5` and i
 
 The device needs a reachable HTTPS origin, a trusted TLS certificate, an issued device token, and a 2.4 GHz Wi-Fi network. Register the hostname and optional port, for example `https://miruba.example.com:8443`. The firmware appends `/v1/board`.
 
+On first boot, the Tab5 opens its touchscreen Wi-Fi setup. Select a network and connect. The Tab5 saves the network and synchronizes its clock to Japan Standard Time via NTP. Then connect the Tab5 to USB and provision the server origin and device token while keeping the saved Wi-Fi profile:
+
+```sh
+python3 tools/provision.py --port "$PORT" --keep-wifi
+```
+
+The command prompts for the HTTPS origin and device token (the token is not echoed). This requires firmware with `SET_API` USB setup support. To provision Wi-Fi and API credentials together in one USB operation, use the full flow below instead.
+
+For an already provisioned device, use **Device info → USB setup** before running either USB provisioning command.
+
 ```sh
 python3 tools/provision.py --port "$PORT"
 ```
 
-Use the USB setup screen on first boot or open the USB provisioning window from device information. The tool prompts for the token and Wi-Fi passphrases without echoing them. Automation can pass `--file` with a local JSON file owned by the current user and saved with mode `0600`. Use [the example](../config/device.example.json) as a template and replace all sample credentials. Run provisioning over a trusted local USB connection.
+The first-boot screen accepts USB setup automatically. The tool prompts for the token and Wi-Fi passphrases without echoing them. Automation can pass `--file` with a local JSON file owned by the current user and saved with mode `0600`. Use [the example](../config/device.example.json) as a template and replace all sample credentials. Run provisioning over a trusted local USB connection.
 
 ### Change Wi-Fi on the device
 

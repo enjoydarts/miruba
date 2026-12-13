@@ -119,6 +119,84 @@ public:
     return result;
   }
 
+  // Save the endpoint independently when USB setup happens before Wi-Fi setup.
+  // The typed save path validates the complete candidate and commits it using
+  // the existing two-slot transaction, retaining the currently selected UI
+  // settings and network credentials.
+  Save saveEndpoint(const uint8_t* json, size_t length, const DeviceConfig& current,
+                    DeviceConfig& output) {
+    if (!json || length == 0 || length > PayloadLimit ||
+        std::memchr(json, '\0', length) != nullptr || current.wifiCount == 0 ||
+        current.wifiCount > 3) return Save::Invalid;
+    for (uint8_t i = 0; i < current.wifiCount; ++i) {
+      if (!validWifiCredential(current.wifi[i])) return Save::Invalid;
+    }
+
+    Input input{json, length};
+    JsonDocument document;
+    if (deserializeJson(document, input, DeserializationOption::NestingLimit(1))) {
+      return Save::Invalid;
+    }
+    for (size_t i = input.consumed; i < length; ++i) {
+      if (!whitespace(json[i])) return Save::Invalid;
+    }
+
+    const JsonObjectConst object = document.as<JsonObjectConst>();
+    if (object.isNull() || object.size() != 3 || !object["v"].is<unsigned>() ||
+        object["v"].as<unsigned>() != 1) return Save::Invalid;
+    for (JsonPairConst pair : object) {
+      const JsonString key = pair.key();
+      if (!(key == "v" || key == "url" || key == "token")) return Save::Invalid;
+    }
+
+    DeviceConfig candidate = current;
+    if (!copyString(object["url"], candidate.origin) || !originValid(candidate.origin) ||
+        !copyString(object["token"], candidate.token, 43) || !tokenValid(candidate.token)) {
+      wipe(&candidate, sizeof candidate);
+      return Save::Invalid;
+    }
+    const Save result = save(candidate, output);
+    wipe(&candidate, sizeof candidate);
+    return result;
+  }
+
+  bool loadInitialWifi(WifiCredential& output) {
+    WifiCredential candidate{};
+    Preferences prefs;
+    if (!prefs.begin("t5market", true)) return false;
+    const bool read = prefs.getBytesLength("wifi0") == sizeof candidate &&
+                      prefs.getBytes("wifi0", &candidate, sizeof candidate) == sizeof candidate;
+    prefs.end();
+    const bool valid = read && validWifiCredential(candidate);
+    if (valid) output = candidate;
+    wipe(&candidate, sizeof candidate);
+    return valid;
+  }
+
+  bool saveInitialWifi(const WifiCredential& credential) {
+    WifiCredential candidate = credential;
+    if (!validWifiCredential(candidate)) {
+      wipe(&candidate, sizeof candidate);
+      return false;
+    }
+
+    Preferences prefs;
+    if (!prefs.begin("t5market", false)) {
+      wipe(&candidate, sizeof candidate);
+      return false;
+    }
+    const bool written = prefs.putBytes("wifi0", &candidate, sizeof candidate) == sizeof candidate;
+    WifiCredential check{};
+    const bool verified = written && prefs.getBytesLength("wifi0") == sizeof check &&
+                          prefs.getBytes("wifi0", &check, sizeof check) == sizeof check &&
+                          validWifiCredential(check) &&
+                          std::memcmp(&candidate, &check, sizeof check) == 0;
+    prefs.end();
+    wipe(&candidate, sizeof candidate);
+    wipe(&check, sizeof check);
+    return verified;
+  }
+
   static bool validWifiCredential(const WifiCredential& credential) {
     const void* terminator = std::memchr(credential.ssid, '\0', sizeof credential.ssid);
     if (!terminator || credential.ssid[0] == '\0' || !wifiNameValid(credential.ssid)) return false;

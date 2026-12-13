@@ -5,6 +5,7 @@
 #include <WiFi.h>
 #include <Wire.h>
 #include <esp_heap_caps.h>
+#include <esp_sntp.h>
 #include <mbedtls/base64.h>
 #include <time.h>
 
@@ -58,6 +59,8 @@ class App {
   QueueHandle_t networkQueue_ = nullptr;
   TaskHandle_t networkTask_ = nullptr;
   bool configured_ = false;
+  bool setupHelp_ = false;
+  inline static std::atomic<bool> timeSynchronized_{false};
   bool diagnostic_ = false;
   WifiSettings wifiSettings_;
   // The main loop and network task hand off these buffers through wifiWork_.
@@ -100,6 +103,7 @@ class App {
   int touchPage_ = 0;
   bool touchExtra_ = false;
   char status_[32] = "CONFIG REQUIRED";
+  static constexpr tab5::Rect setupButton_{32, 560, 440, 80};
 #if MIRUBA_HAS_KEYBOARD
   m5::unit::UnitUnified units_;
   m5::unit::UnitTab5Keyboard keyboard_;
@@ -178,6 +182,15 @@ class App {
         return "";
     }
   }
+  static void onTimeSynchronized(timeval* now) {
+    if (now && now->tv_sec >= 1700000000)
+      timeSynchronized_ = true;
+  }
+  static bool synchronizedTime(struct tm& local) {
+    if (!timeSynchronized_)
+      return false;
+    return getLocalTime(&local, 0);
+  }
   void sessionText(const char* market, const tab5::Session& session, char* out, size_t size) {
     snprintf(out, size, "%s %02d/%02d/%02d %s", market, int((session.day / 10000) % 100),
              int((session.day / 100) % 100), int(session.day % 100), phaseName(session.phase));
@@ -197,6 +210,8 @@ class App {
     if (configured_) {
       brightness_ = config_.brightness;
       dim_ = config_.night;
+    } else if (configStore_.loadInitialWifi(config_.wifi[0])) {
+      config_.wifiCount = 1;
     }
     return configured_;
   }
@@ -215,7 +230,8 @@ class App {
       ++endpointGeneration_;
     if (configMutex_)
       xSemaphoreGive(configMutex_);
-    configured_ = true;
+    if (!wifiOnly)
+      configured_ = true;
     refreshRequested_ = true;
     if (!wifiOnly) {
       rateLimitUntil_ = 0;
@@ -262,12 +278,12 @@ class App {
       char clock[28];
       snprintf(clock, sizeof(clock), "%02d:%02d:%02d JST", local.tm_hour, local.tm_min, local.tm_sec);
       d.drawString(clock, 24, 22);
-    } else if (getLocalTime(&local, 0)) {
+    } else if (synchronizedTime(local)) {
       char clock[24];
       snprintf(clock, sizeof(clock), "%02d:%02d:%02d JST", local.tm_hour, local.tm_min, local.tm_sec);
       d.drawString(clock, 24, 22);
     } else
-      d.drawString("--:-- JST", 24, 22);
+      d.drawString("NTP 同期待ち", 24, 22);
     d.setTextColor(board_.replay ? amber : muted, bg);
     d.drawString(board_.replay ? "DEMO" : status_, 250, 22);
     d.setFont(&fonts::lgfxJapanGothic_12);
@@ -486,6 +502,51 @@ class App {
       d.drawString(remaining, 74, 620);
     }
   }
+  void drawSetup() {
+    auto& d = M5.Display;
+    d.fillScreen(bg);
+    d.setTextDatum(0);
+    d.setTextColor(white, bg);
+    d.setFont(&fonts::lgfxJapanGothic_32);
+    d.drawString("Miruba  初期設定", 32, 40);
+    d.setFont(&fonts::lgfxJapanGothic_24);
+    d.drawString("Wi-Fiと本番APIの初期設定", 32, 138);
+    d.setFont(&fonts::lgfxJapanGothic_20);
+    d.setTextColor(muted, bg);
+    if (setupHelp_) {
+      d.drawString("Wi-Fiを選んだ後、MacからUSB-Cで接続先と端末トークンを登録します。", 32, 215);
+      d.drawString("すでに設定したWi-Fiはそのまま使えます。", 32, 270);
+    } else {
+      d.drawString("Wi-Fiを選び、Tab5の画面からパスワードを入力してください。", 32, 215);
+      d.drawString("接続後に日本時間へ同期します。相場表示には端末登録が必要です。", 32, 270);
+    }
+    d.drawRoundRect(setupButton_.x, setupButton_.y, setupButton_.w, setupButton_.h, 10, muted);
+    d.setTextColor(white, bg);
+    d.drawString(setupHelp_ ? "戻る" : "USB設定の手順", 58, 584);
+    if (networkTask_) {
+      const auto entry = WifiSettings::Entry;
+      d.drawRoundRect(entry.x, entry.y, entry.w, entry.h, 9, muted);
+      d.drawString("Wi-Fi設定", entry.x + 42, entry.y + 18);
+    }
+    drawSetupStatus();
+  }
+  void drawSetupStatus() {
+    auto& d = M5.Display;
+    d.fillRect(32, 382, 1216, 96, bg);
+    d.setTextDatum(0);
+    d.setFont(&fonts::lgfxJapanGothic_20);
+    d.setTextColor(muted, bg);
+    const bool connected = WiFi.status() == WL_CONNECTED;
+    d.drawString(connected ? "Wi-Fi 接続済み" : "Wi-Fi 未接続", 32, 394);
+    struct tm local{};
+    if (synchronizedTime(local)) {
+      char clock[32];
+      snprintf(clock, sizeof(clock), "%02d:%02d:%02d JST", local.tm_hour, local.tm_min, local.tm_sec);
+      d.drawString(clock, 32, 440);
+    } else if (connected) {
+      d.drawString("NTPで時刻を同期中", 32, 440);
+    }
+  }
   void drawDiagnostic() {
     auto& d = M5.Display;
     d.fillScreen(bg);
@@ -521,6 +582,10 @@ class App {
       wifiSettings_.draw();
       return;
     }
+    if (!configured_) {
+      drawSetup();
+      return;
+    }
     if (diagnostic_) {
       drawDiagnostic();
       return;
@@ -532,7 +597,7 @@ class App {
   }
   void updateBrightness(uint32_t now) {
     struct tm local{};
-    const bool clockReady = getLocalTime(&local, 0);
+    const bool clockReady = synchronizedTime(local);
     if (wakeUntil_ && static_cast<int32_t>(now - wakeUntil_) >= 0)
       wakeUntil_ = 0;
     const bool nightHours = clockReady && (local.tm_hour >= 23 || local.tm_hour < 7);
@@ -558,15 +623,18 @@ class App {
   }
   void serialReply(const char* code) { Serial.printf("TAB5 ERR %s\n", code); }
   bool acceptSet(uint32_t now) {
-    if (inputOverflow_ || !usbWindow_ || !nonce_[0] || now - nonceAt_ > 60000)
+    if (inputOverflow_ || (configured_ && !usbWindow_) || !nonce_[0] || now - nonceAt_ > 60000 ||
+        wifiWork_ != WifiWork::Idle)
       return false;
-    const char prefix[] = "SET ";
-    if (inputLength_ < sizeof(prefix) - 1 + 32 + 1 ||
-        std::memcmp(inputLine_, prefix, sizeof(prefix) - 1) != 0)
+    const bool endpointOnly = std::strncmp(inputLine_, "SET_API ", 8) == 0;
+    const char* prefix = endpointOnly ? "SET_API " : "SET ";
+    const size_t prefixLength = std::strlen(prefix);
+    const size_t payloadOffset = prefixLength + 33;
+    if (inputLength_ <= payloadOffset || std::memcmp(inputLine_, prefix, prefixLength) != 0)
       return false;
-    if (std::memcmp(inputLine_ + 4, nonce_, 32) != 0 || inputLine_[36] != ' ')
+    if (std::memcmp(inputLine_ + prefixLength, nonce_, 32) != 0 || inputLine_[payloadOffset - 1] != ' ')
       return false;
-    char* encoded = inputLine_ + 37;
+    char* encoded = inputLine_ + payloadOffset;
     size_t encodedLength = std::strlen(encoded);
     if (!encodedLength || encodedLength > 1920 || encodedLength % 4 == 1)
       return false;
@@ -597,7 +665,8 @@ class App {
       return true;
     }
     DeviceConfig candidate;
-    auto saved = configStore_.save(jsonPayload_, decoded, candidate);
+    const auto saved = endpointOnly ? configStore_.saveEndpoint(jsonPayload_, decoded, config_, candidate)
+                                    : configStore_.save(jsonPayload_, decoded, candidate);
     volatile uint8_t* wipePayload = jsonPayload_;
     for (size_t i = 0; i < sizeof(jsonPayload_); ++i)
       wipePayload[i] = 0;
@@ -615,8 +684,12 @@ class App {
     usbWindow_ = false;
     nonce_[0] = 0;
     clearPending_ = false;
+    wifiSettings_.clearPassword();
+    wifiSettings_.page = WifiSettings::Page::Closed;
     Serial.println("TAB5 OK 1");
     strcpy(status_, "CONFIGURED");
+    diagnostic_ = false;
+    redraw();
     return true;
   }
   bool acceptClear(uint32_t now) {
@@ -642,7 +715,10 @@ class App {
     nonce_[0] = 0;
     Serial.println("TAB5 OK 1");
     strcpy(status_, "CONFIG REQUIRED");
-    drawDiagnostic();
+    setupHelp_ = false;
+    if (networkTask_)
+      openWifiSettings();
+    redraw();
   }
   void serviceUSB(uint32_t now) {
     if ((!configured_ || usbWindow_) && (!lastReady_ || now - lastReady_ >= 1000)) {
@@ -786,8 +862,6 @@ class App {
   }
 
   void networkLoop() {
-    while (!configured_)
-      vTaskDelay(pdMS_TO_TICKS(1000));
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
     WiFi.setScanTimeout(12000);
@@ -868,19 +942,24 @@ class App {
         delaySeconds = 5;
         configTzTime("JST-9", "pool.ntp.org", "time.google.com");
       }
-      if (time(nullptr) < 1700000000) {
+      if (!timeSynchronized_) {
+        report(message, "SYNCING NTP", networkQueue_);
         const uint32_t started = millis();
-        while (time(nullptr) < 1700000000 && WiFi.status() == WL_CONNECTED &&
+        while (!timeSynchronized_ && WiFi.status() == WL_CONNECTED &&
                millis() - started < 15000 && wifiWork_ == WifiWork::Idle) {
           vTaskDelay(pdMS_TO_TICKS(100));
         }
         if (wifiWork_ != WifiWork::Idle)
           continue;
-        if (time(nullptr) < 1700000000) {
+        if (!timeSynchronized_) {
           report(message, "TIME NOT SYNCED", networkQueue_);
-          doNotSendBefore = millis() + 60000;
+          waitForWifiWork(1000);
           continue;
         }
+      }
+      if (!deviceConfig.origin[0] || !deviceConfig.token[0]) {
+        waitForWifiWork(1000);
+        continue;
       }
       if (lastRequestStarted && millis() - lastRequestStarted < 5000) {
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -963,6 +1042,14 @@ class App {
     wifiWork_ = WifiWork::ScanRequested;
   }
 
+  void openWifiSettings() {
+    usbWindow_ = false;
+    nonce_[0] = 0;
+    clearInput();
+    wifiSettings_.open();
+    requestWifiScan();
+  }
+
   void submitWifi(bool useSaved) {
     if (wifiWork_ != WifiWork::Idle || wifiSettings_.selected >= wifiSettings_.count)
       return;
@@ -1006,19 +1093,29 @@ class App {
     } else if (work == WifiWork::Joined || work == WifiWork::JoinFailed) {
       if (work == WifiWork::Joined) {
         DeviceConfig next = config_;
+        const bool initial = !configured_;
         next.wifi[0] = pendingNetwork_;
         next.wifiCount = 1;
-        for (uint8_t i = 0; i < config_.wifiCount && next.wifiCount < 3; ++i) {
-          if (strcmp(config_.wifi[i].ssid, pendingNetwork_.ssid) != 0)
-            next.wifi[next.wifiCount++] = config_.wifi[i];
+        bool saved;
+        if (initial) {
+          saved = configStore_.saveInitialWifi(pendingNetwork_);
+        } else {
+          for (uint8_t i = 0; i < config_.wifiCount && next.wifiCount < 3; ++i) {
+            if (strcmp(config_.wifi[i].ssid, pendingNetwork_.ssid) != 0)
+              next.wifi[next.wifiCount++] = config_.wifi[i];
+          }
+          saved = configStore_.save(next, next) == ConfigStore::Save::OK;
         }
-        const auto result = configStore_.save(next, next);
-        if (result == ConfigStore::Save::OK) {
+        if (saved) {
           publishConfig(next, true);
           wifiSettings_.showList();
           for (unsigned i = 0; i < wifiSettings_.count; ++i)
             wifiSettings_.networks[i].saved = savedWifi(wifiSettings_.networks[i].ssid) != nullptr;
           wifiSettings_.notice = "Wi-Fiを変更しました";
+          if (initial) {
+            setupHelp_ = true;
+            wifiSettings_.page = WifiSettings::Page::Closed;
+          }
           wifiWork_ = WifiWork::Idle;
         } else {
           wifiSettings_.page = WifiSettings::Page::Password;
@@ -1071,6 +1168,16 @@ class App {
       redraw();
       return;
     }
+    if (!configured_) {
+      if (setupButton_.has(x, y)) {
+        setupHelp_ = !setupHelp_;
+        redraw();
+      } else if (networkTask_ && WifiSettings::Entry.has(x, y)) {
+        openWifiSettings();
+        redraw();
+      }
+      return;
+    }
     if (diagnostic_) {
       if (tab5::Rect{1000, 640, 256, 64}.has(x, y)) {
         diagnostic_ = false;
@@ -1086,11 +1193,7 @@ class App {
         return;
       }
       if (configured_ && networkTask_ && !clearPending_ && WifiSettings::Entry.has(x, y)) {
-        usbWindow_ = false;
-        nonce_[0] = 0;
-        clearInput();
-        wifiSettings_.open();
-        requestWifiScan();
+        openWifiSettings();
         redraw();
       }
       return;
@@ -1238,6 +1341,7 @@ class App {
     d.fillScreen(bg);
     WiFi.setPins(GPIO_NUM_12, GPIO_NUM_13, GPIO_NUM_11, GPIO_NUM_10, GPIO_NUM_9, GPIO_NUM_8,
                  GPIO_NUM_15);
+    sntp_set_time_sync_notification_cb(onTimeSynchronized);
 #if MIRUBA_HAS_KEYBOARD
     hasKeyboard_ = beginKeyboard();
 #endif
@@ -1246,14 +1350,13 @@ class App {
     appliedBrightness_ = brightness_;
     configMutex_ = xSemaphoreCreateMutex();
     networkQueue_ = xQueueCreate(1, sizeof(NetworkMessage*));
-    if (configured_ && networkQueue_ && configMutex_)
+    if (networkQueue_ && configMutex_)
       xTaskCreatePinnedToCore(networkTaskEntry, "miruba-net", 32768, this, 1, &networkTask_,
                               tskNO_AFFINITY);
     selection_.market(board_.focus);
-    if (configured_)
-      redraw();
-    else
-      drawDiagnostic();
+    if (!configured_ && !config_.wifiCount && networkTask_)
+      openWifiSettings();
+    redraw();
   }
   void tick(uint32_t now) {
     if (rateLimitUntil_ && static_cast<int32_t>(now - rateLimitUntil_) >= 0)
@@ -1275,7 +1378,7 @@ class App {
       for (int i = 0; i < 16 && !keyboard_.empty(); ++i) {
         const auto event = keyboard_.oldest();
         keyboard_.discard();
-        if (wifiSettings_.page == WifiSettings::Page::Closed &&
+        if (configured_ && wifiSettings_.page == WifiSettings::Page::Closed &&
             event.type == m5::unit::tab5_keyboard::EventType::Hid && event.hid.keycode)
           keyboardAction(event.hid.keycode, now);
       }
@@ -1318,7 +1421,7 @@ class App {
             tab5::Rect{560, 640, 168, 64}.has(detail.x, detail.y) && now - clearHoldStarted_ >= 5000)
           finishClear();
         clearHolding_ = false;
-      } else if (now - lastTouch_ >= 30 && now - lastTouch_ <= 700 && touchWifiPage_ == wifiSettings_.page) {
+      } else if (detail.wasReleased() && now - lastTouch_ <= 700 && touchWifiPage_ == wifiSettings_.page) {
         if (touchWifiPage_ != WifiSettings::Page::Closed) {
           if (samePosition)
             handleTap(touchX_, touchY_, now);
@@ -1329,9 +1432,6 @@ class App {
       }
       touchTarget_ = {tab5::Hit::None, -1};
     }
-    if (configured_ && !networkTask_ && networkQueue_ && configMutex_)
-      xTaskCreatePinnedToCore(networkTaskEntry, "miruba-net", 32768, this, 1, &networkTask_,
-                              tskNO_AFFINITY);
     if (networkQueue_ && !touchWasDown_) {
       NetworkMessage* message = nullptr;
       if (xQueueReceive(networkQueue_, &message, 0) == pdTRUE && message) {
@@ -1365,7 +1465,9 @@ class App {
       lastClock_ = now;
       if (wifiSettings_.page != WifiSettings::Page::Closed)
         return;
-      if (diagnostic_)
+      if (!configured_)
+        drawSetupStatus();
+      else if (diagnostic_)
         drawDiagnostic();
       else
         drawHeader();

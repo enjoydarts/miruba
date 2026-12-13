@@ -18,6 +18,24 @@ int main() {
   ConfigStore store;
   DeviceConfig config;
   assert(store.load(config) == ConfigStore::Load::Missing);
+
+  // Bootstrap credentials are isolated from the v1 configuration slots and
+  // remain covered by clear()'s existing Preferences namespace.
+  miruba::WifiCredential bootstrap{};
+  assert(!store.loadInitialWifi(bootstrap));
+  std::strcpy(bootstrap.ssid, "Setup network");
+  std::strcpy(bootstrap.password, "bootstrap-secret");
+  assert(store.saveInitialWifi(bootstrap));
+  miruba::WifiCredential loadedBootstrap{};
+  assert(store.loadInitialWifi(loadedBootstrap));
+  assert(std::strcmp(loadedBootstrap.ssid, "Setup network") == 0);
+  assert(std::strcmp(loadedBootstrap.password, "bootstrap-secret") == 0);
+  auto badBootstrap = bootstrap;
+  std::strcpy(badBootstrap.password, "short");
+  assert(!store.saveInitialWifi(badBootstrap));
+  assert(store.loadInitialWifi(loadedBootstrap));
+  assert(std::strcmp(loadedBootstrap.password, "bootstrap-secret") == 0);
+
   const auto first = base + "}";
   assert(save(store, config, first) == ConfigStore::Save::OK);
   assert(config.brightness == 98 && config.wifiCount == 1 && config.rotation == -1 && config.night);
@@ -33,6 +51,7 @@ int main() {
   assert(std::string(config.origin) == "https://board.example.org:8443");
   assert(std::string(config.token) == token);
   assert(std::string(config.wifi[0].ssid) == "Office 2.4 GHz");
+
   assert(std::string(config.wifi[0].password) == "new-secret");
   assert(store.load(config) == ConfigStore::Load::Active);
   assert(std::string(config.wifi[0].ssid) == "Office 2.4 GHz");
@@ -66,5 +85,37 @@ int main() {
   assert(store.load(config) == ConfigStore::Load::Fallback && config.brightness == 98);
   Preferences::values["cfgB"].back() ^= 1;
   assert(store.load(config) == ConfigStore::Load::Missing);
+
+  // USB endpoint registration changes only the API identity. It requires an
+  // already selected secured network and retains all other device settings.
+  auto endpointBase = config;
+  endpointBase.wifiCount = 1;
+  std::strcpy(endpointBase.wifi[0].ssid, "Office 2.4 GHz");
+  std::strcpy(endpointBase.wifi[0].password, "new-secret");
+  endpointBase.brightness = 148;
+  endpointBase.rotation = 2;
+  endpointBase.night = false;
+  const std::string endpoint = "{\"v\":1,\"url\":\"https://new.example.org\",\"token\":\"" +
+                               std::string(43, 'B') + "\"}";
+  DeviceConfig endpointResult{};
+  assert(store.saveEndpoint(reinterpret_cast<const uint8_t*>(endpoint.data()), endpoint.size(),
+                            endpointBase, endpointResult) == ConfigStore::Save::OK);
+  assert(std::string(endpointResult.origin) == "https://new.example.org");
+  assert(std::string(endpointResult.token) == std::string(43, 'B'));
+  assert(endpointResult.wifiCount == endpointBase.wifiCount);
+  assert(std::string(endpointResult.wifi[0].ssid) == std::string(endpointBase.wifi[0].ssid));
+  assert(std::string(endpointResult.wifi[0].password) == std::string(endpointBase.wifi[0].password));
+  assert(endpointResult.brightness == endpointBase.brightness &&
+         endpointResult.rotation == endpointBase.rotation && endpointResult.night == endpointBase.night);
+  const std::string extraEndpoint = endpoint.substr(0, endpoint.size() - 1) + ",\"wifi\":[]}";
+  assert(store.saveEndpoint(reinterpret_cast<const uint8_t*>(extraEndpoint.data()),
+                            extraEndpoint.size(), endpointBase, endpointResult) == ConfigStore::Save::Invalid);
+  auto noNetwork = endpointBase;
+  noNetwork.wifiCount = 0;
+  assert(store.saveEndpoint(reinterpret_cast<const uint8_t*>(endpoint.data()), endpoint.size(),
+                            noNetwork, endpointResult) == ConfigStore::Save::Invalid);
+  assert(store.load(config) == ConfigStore::Load::Active);
+  assert(std::string(config.origin) == "https://new.example.org");
   assert(store.clear() && Preferences::values.empty());
+  assert(!store.loadInitialWifi(loadedBootstrap));
 }
