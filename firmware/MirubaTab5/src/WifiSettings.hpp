@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "BoardIcons.hpp"
 #include "generated/Layout.hpp"
 
 namespace miruba {
@@ -116,7 +117,7 @@ class WifiSettings {
     if (page == Page::Closed) return;
     auto& display = M5.Display;
     display.fillScreen(Background);
-    display.setTextDatum(0);
+    display.setTextDatum(lgfx::textdatum_t::top_left);
     display.setTextColor(White, Background);
     display.setFont(&fonts::lgfxJapanGothic_32);
     if (page == Page::List) {
@@ -185,24 +186,29 @@ class WifiSettings {
             static_cast<int16_t>(width), KeyHeight};
   }
 
-  static void drawButton(M5GFX& display, tab5::Rect rect, const char* label) {
+  static void drawButton(M5GFX& display, tab5::Rect rect, const char* label,
+                         BoardIcon icon = BoardIcon::None) {
     display.drawRoundRect(rect.x, rect.y, rect.w, rect.h, 9, Muted);
     display.setFont(&fonts::lgfxJapanGothic_16);
     display.setTextColor(White, Background);
-    display.setTextDatum(4);
-    display.drawString(label, rect.x + rect.w / 2, rect.y + rect.h / 2);
-    display.setTextDatum(0);
+    display.setTextDatum(lgfx::textdatum_t::middle_center);
+    if (icon != BoardIcon::None)
+      drawBoardIcon(display, icon, rect.x + 14, rect.y + rect.h / 2 - 10, White);
+    display.drawString(label, rect.x + rect.w / 2 + (icon == BoardIcon::None ? 0 : 12), rect.y + rect.h / 2);
+    display.setTextDatum(lgfx::textdatum_t::top_left);
   }
 
   static void drawKey(M5GFX& display, tab5::Rect rect, const char* label,
-                      bool enabled = true) {
+                      bool enabled = true, BoardIcon icon = BoardIcon::None) {
     display.fillRoundRect(rect.x, rect.y, rect.w, rect.h, 8, enabled ? Panel : Background);
     display.drawRoundRect(rect.x, rect.y, rect.w, rect.h, 8, enabled ? Muted : Disabled);
     display.setFont(&fonts::lgfxJapanGothic_16);
     display.setTextColor(enabled ? White : Disabled, enabled ? Panel : Background);
-    display.setTextDatum(4);
-    display.drawString(label, rect.x + rect.w / 2, rect.y + rect.h / 2);
-    display.setTextDatum(0);
+    display.setTextDatum(lgfx::textdatum_t::middle_center);
+    if (icon != BoardIcon::None)
+      drawBoardIcon(display, icon, rect.x + 12, rect.y + rect.h / 2 - 10, enabled ? White : Disabled);
+    display.drawString(label, rect.x + rect.w / 2 + (icon == BoardIcon::None ? 0 : 12), rect.y + rect.h / 2);
+    display.setTextDatum(lgfx::textdatum_t::top_left);
   }
 
   void drawList(M5GFX& display) const {
@@ -224,7 +230,7 @@ class WifiSettings {
       const unsigned index = firstVisible_ + row;
       if (index == highlighted && network.supported)
         display.drawRoundRect(rect.x, rect.y, rect.w, rect.h, 10, Green);
-      display.setTextDatum(0);
+      display.setTextDatum(lgfx::textdatum_t::top_left);
       display.setFont(&fonts::lgfxJapanGothic_20);
       display.setTextColor(color, Panel);
       display.drawString(network.ssid, rect.x + 18, rect.y + 8);
@@ -235,16 +241,16 @@ class WifiSettings {
       display.setTextColor(network.supported ? Muted : Disabled, Panel);
       display.drawString(detail, rect.x + 18, rect.y + 42);
       if (network.saved) {
-        display.setTextDatum(2);
+        display.setTextDatum(lgfx::textdatum_t::top_right);
         display.setTextColor(Green, Panel);
         display.drawString("保存済み", rect.x + rect.w - 18, rect.y + 22);
-        display.setTextDatum(0);
+        display.setTextDatum(lgfx::textdatum_t::top_left);
       }
     }
-    drawButton(display, Rescan, scanning ? "検索中" : "再検索");
+    drawButton(display, Rescan, scanning ? "検索中" : "再検索", BoardIcon::Refresh);
     if (firstVisible_ > 0) drawButton(display, Previous, "前へ");
     if (firstVisible_ + VisibleNetworks < count) drawButton(display, Next, "次へ");
-    drawButton(display, Back, "戻る");
+    drawButton(display, Back, "戻る", BoardIcon::Back);
   }
 
   void drawPassword(M5GFX& display) const {
@@ -268,8 +274,8 @@ class WifiSettings {
     } else {
       drawAlphaKeys(display);
     }
-    drawButton(display, Back, "戻る");
-    if (networks[selected].saved) drawButton(display, Saved, "保存済みで接続");
+    drawButton(display, Back, "戻る", BoardIcon::Back);
+    if (networks[selected].saved) drawButton(display, Saved, "保存済みで接続", BoardIcon::Wifi);
   }
 
   void drawAlphaKeys(M5GFX& display) const {
@@ -289,7 +295,7 @@ class WifiSettings {
       char label[2]{withShift(AlphaBottom[column]), 0};
       drawKey(display, wideKey(3, column + 1, 112), label);
     }
-    drawKey(display, wideKey(3, 8, 112), "削除");
+    drawKey(display, wideKey(3, 8, 112), "削除", true, BoardIcon::Erase);
     drawKey(display, wideKey(4, 0, 248), "記号");
     drawKey(display, wideKey(4, 2, 744), "Space");
     drawKey(display, wideKey(4, 8, 240), "完了", passwordLength_ >= 8);
@@ -305,7 +311,7 @@ class WifiSettings {
     drawKey(display, key(3, 0), "`");
     drawKey(display, key(3, 1), "~");
     drawKey(display, wideKey(3, 2, 744), "Space");
-    drawKey(display, wideKey(3, 8, 240), "削除");
+    drawKey(display, wideKey(3, 8, 240), "削除", true, BoardIcon::Erase);
     drawKey(display, wideKey(4, 0, 248), "英字");
     drawKey(display, wideKey(4, 8, 240), "完了", passwordLength_ >= 8);
   }

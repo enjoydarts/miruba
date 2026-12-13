@@ -16,6 +16,7 @@
 #include <string>
 
 #include "BoardTransport.hpp"
+#include "BoardIcons.hpp"
 #include "ConfigStore.hpp"
 #include "WifiSettings.hpp"
 #include "generated/Board.hpp"
@@ -55,6 +56,7 @@ class App {
 
   tab5::Selection selection_;
   tab5::Board board_;
+  M5Canvas clockLayer_{&M5.Display};
   ConfigStore configStore_;
   DeviceConfig config_{};
   SemaphoreHandle_t configMutex_ = nullptr;
@@ -219,8 +221,7 @@ class App {
   }
 
   // Fit text to its column while always restoring the scale for subsequent drawing.
-  static int drawFitted(const char* text, int x, int y, int width, float preferred = 1.0f) {
-    auto& d = M5.Display;
+  static int drawFitted(lgfx::LGFXBase& d, const char* text, int x, int y, int width, float preferred = 1.0f) {
     d.setTextSize(1);
     const int measured = d.textWidth(text);
     const float scale = std::min(preferred, float(width) / std::max(1, measured));
@@ -228,6 +229,9 @@ class App {
     const int advance = d.drawString(text, x, y);
     d.setTextSize(1);
     return advance;
+  }
+  static int drawFitted(const char* text, int x, int y, int width, float preferred = 1.0f) {
+    return drawFitted(M5.Display, text, x, y, width, preferred);
   }
   bool loadConfig() {
     const auto loaded = configStore_.load(config_);
@@ -293,7 +297,7 @@ class App {
   void drawMarketStatus(const char* market, const tab5::Session& session, int x, int width) {
     auto& d = M5.Display;
     char label[56], next[12];
-    d.setTextDatum(0);
+    d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setFont(&fonts::lgfxJapanGothic_24);
     d.setTextColor(session.phase == tab5::SessionPhase::Open ? green : muted, bg);
     snprintf(label, sizeof(label), "%s  %s", market, phaseLabel(session.phase));
@@ -306,10 +310,13 @@ class App {
       drawFitted(label, x, 49, width);
     }
   }
-  void drawHeader() {
-    auto& d = M5.Display;
-    d.fillRect(0, 0, 888, 80, bg);
-    d.setTextDatum(0);
+  void drawClock() {
+    const bool buffered = clockLayer_.getBuffer() != nullptr;
+    lgfx::LGFXBase& d = buffered ? static_cast<lgfx::LGFXBase&>(clockLayer_) : M5.Display;
+    const int x = buffered ? 0 : 20;
+    const int y = buffered ? 0 : 8;
+    d.fillRect(x, y, 222, 64, bg);
+    d.setTextDatum(lgfx::textdatum_t::top_left);
     struct tm local{};
     const bool replay = board_.valid && board_.replay;
     bool clockReady = false;
@@ -324,18 +331,26 @@ class App {
       snprintf(clock, sizeof(clock), "%02d:%02d:%02d", local.tm_hour, local.tm_min, local.tm_sec);
       d.setTextColor(white, bg);
       d.setFont(&fonts::lgfxJapanGothic_40);
-      drawFitted(clock, 24, 15, 166);
+      drawFitted(d, clock, x + 4, y + 7, 166);
       d.setFont(&fonts::lgfxJapanGothic_20);
       d.setTextColor(muted, bg);
-      d.drawString("JST", 198, 30);
+      d.drawString("JST", x + 178, y + 22);
     } else {
       d.setFont(&fonts::lgfxJapanGothic_20);
       d.setTextColor(muted, bg);
-      d.drawString("NTP 同期待ち", 24, 25);
+      d.drawString("NTP 同期待ち", x + 4, y + 17);
     }
+    if (buffered)
+      clockLayer_.pushSprite(20, 8);
+  }
+  void drawHeader() {
+    auto& d = M5.Display;
+    d.fillRect(0, 0, 888, 80, bg);
+    const bool replay = board_.valid && board_.replay;
+    drawClock();
 
     d.fillRoundRect(248, 20, 120, 38, 8, replay ? amber : control);
-    d.setTextDatum(4);
+    d.setTextDatum(lgfx::textdatum_t::middle_center);
     d.setFont(&fonts::lgfxJapanGothic_20);
     d.setTextColor(replay ? bg : white, replay ? amber : control);
     drawFitted(replay ? "DEMO" : status_, 308, 39, 110);
@@ -352,7 +367,7 @@ class App {
     auto& d = M5.Display;
     constexpr uint16_t card = 0x1106; // #102337
     d.fillRoundRect(888, 0, 368, 80, 10, card);
-    d.setTextDatum(0);
+    d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setFont(&fonts::lgfxJapanGothic_20);
     d.setTextColor(muted, card);
     d.drawString("USD/JPY", 908, 10);
@@ -368,7 +383,7 @@ class App {
     priceText(q.price, value, sizeof(value));
     quoteTimeText(q, info, sizeof(info));
 
-    d.setTextDatum(2);
+    d.setTextDatum(lgfx::textdatum_t::top_right);
     d.setFont(&fonts::lgfxJapanGothic_32);
     d.setTextColor(white, card);
     drawFitted(value, 1107, 18, 111);
@@ -379,7 +394,7 @@ class App {
       d.setTextColor(changeColor(&q), card);
       drawFitted(change, 1234, 21, 115, 1.08f);
     }
-    d.setTextDatum(0);
+    d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setFont(&fonts::lgfxJapanGothic_20);
     d.setTextColor(q.quality == 1 ? amber : muted, card);
     drawFitted(info, 908, 52, 326);
@@ -391,7 +406,7 @@ class App {
   void drawMain() {
     auto& d = M5.Display;
     d.fillRoundRect(24, 96, 704, 520, 20, panel);
-    d.setTextDatum(0);
+    d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setTextColor(white, panel);
     d.setFont(&fonts::lgfxJapanGothic_40);
     const auto symbol = selection_.current();
@@ -403,11 +418,8 @@ class App {
 
     const bool pinned = selection_.mode() == tab5::Mode::Pin;
     const uint16_t pinColor = pinned ? amber : control;
-    d.fillRoundRect(tab5::pin.x, tab5::pin.y, tab5::pin.w, tab5::pin.h, 12, pinColor);
-    d.setTextColor(pinned ? bg : white, pinColor);
-    d.setFont(&fonts::lgfxJapanGothic_24);
-    d.setTextDatum(4);
-    d.drawString(pinned ? "固定解除" : "固定", 626, 140);
+    drawBoardButton(tab5::pin, pinned ? "固定解除" : "固定",
+                    pinned ? BoardIcon::Unpin : BoardIcon::Pin, pinColor, pinned ? bg : white);
 
     const auto* q = currentQuote();
     char value[40];
@@ -415,10 +427,10 @@ class App {
       priceText(q->price, value, sizeof(value));
     else
       strcpy(value, "—");
-    d.setTextDatum(0);
+    d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setFont(&fonts::lgfxJapanGothic_40);
     d.setTextColor(q && q->hasPrice ? white : muted, panel);
-    drawFitted(value, 48, 164, 652, 2.6f);
+    drawFitted(value, 48, 177, 652, 2.6f);
 
     if (q && q->hasChange) {
       char pct[20];
@@ -440,7 +452,7 @@ class App {
     if (q) {
       char priceTime[64];
       quoteTimeText(*q, priceTime, sizeof(priceTime));
-      d.setTextDatum(2);
+      d.setTextDatum(lgfx::textdatum_t::top_right);
       d.setFont(&fonts::lgfxJapanGothic_20);
       d.setTextColor(q->quality == 1 ? amber : muted, panel);
       drawFitted(priceTime, 700, 295, 303);
@@ -459,7 +471,7 @@ class App {
     auto& d = M5.Display;
     constexpr int x = 60, y = 419, width = 628, height = 132;
     constexpr uint16_t fill = 0x196D;
-    d.setTextDatum(0);
+    d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setFont(&fonts::lgfxJapanGothic_20);
     d.setTextColor(muted, panel);
     if (!q || q->seriesCount == 0) {
@@ -508,7 +520,7 @@ class App {
         const int32_t day = q->series[start + i].day;
         char date[8];
         snprintf(date, sizeof(date), "%02d/%02d", int((day / 100) % 100), int(day % 100));
-        d.setTextDatum(4);
+        d.setTextDatum(lgfx::textdatum_t::middle_center);
         d.setFont(&fonts::lgfxJapanGothic_20);
         d.setTextColor(muted, panel);
         d.drawString(date, px, 579);
@@ -530,7 +542,7 @@ class App {
         continue;
 
       const auto& q = board_.quotes[index];
-      d.setTextDatum(0);
+      d.setTextDatum(lgfx::textdatum_t::top_left);
       d.setTextColor(white, panel);
       d.setFont(&fonts::lgfxJapanGothic_24);
       drawFitted(displayName(symbol), rect.x + 20, rect.y + 13, 180);
@@ -541,7 +553,7 @@ class App {
       d.setTextColor(q.quality == 1 ? amber : muted, panel);
       drawFitted(info, rect.x + 20, rect.y + 57, rect.w - 40);
 
-      d.setTextDatum(2);
+      d.setTextDatum(lgfx::textdatum_t::top_right);
       d.setFont(&fonts::lgfxJapanGothic_32);
       d.setTextColor(white, panel);
       char price[40];
@@ -561,33 +573,53 @@ class App {
     }
   }
 
-  void drawControls() {
+  void drawBoardButton(tab5::Rect rect, const char* label, BoardIcon icon, uint16_t fill,
+                       uint16_t ink) {
     auto& d = M5.Display;
-    d.setTextDatum(4);
+    constexpr int iconInset = 12;
+    constexpr int labelInset = 40;
+    constexpr int rightInset = 10;
+    const int centerY = rect.y + rect.h / 2;
+    d.fillRoundRect(rect.x, rect.y, rect.w, rect.h, 12, fill);
+    drawBoardIcon(d, icon, rect.x + iconInset, centerY - 10, ink);
+    d.setTextDatum(lgfx::textdatum_t::middle_center);
     d.setFont(&fonts::lgfxJapanGothic_24);
-    const tab5::Rect rects[] = {tab5::automatic, tab5::period5, tab5::period20, tab5::period60,
-                              tab5::refresh, tab5::pages, tab5::diagnostic};
-    const auto rows = tab5::visibleRows(selection_.current(), board_.extraUS);
-    char pageLabel[26], peekLabel[24];
-    snprintf(pageLabel, sizeof(pageLabel), "比較   %d / %d", page_ + 1, std::max(1, rows.pageCount()));
+    d.setTextColor(ink, fill);
+    const int labelWidth = rect.w - labelInset - rightInset;
+    d.setClipRect(rect.x + labelInset, rect.y, labelWidth, rect.h);
+    drawFitted(label, rect.x + labelInset + labelWidth / 2, centerY, labelWidth);
+    d.clearClipRect();
+  }
+
+  void drawAutomaticControl() {
+    char peekLabel[24];
     const auto seconds = (selection_.peekRemainingMs(millis()) + 999u) / 1000u;
     snprintf(peekLabel, sizeof(peekLabel), "自動へ %lu秒", static_cast<unsigned long>(seconds));
-    const char* labels[] = {selection_.mode() == tab5::Mode::Peek ? peekLabel : "自動", "5日",
-                            "20日", "60日", "再取得", pageLabel, "端末情報"};
-    const bool active[] = {selection_.mode() == tab5::Mode::Auto, period_ == 5, period_ == 20,
-                           period_ == 60, false, false, false};
-    for (size_t i = 0; i < sizeof(rects) / sizeof(rects[0]); ++i) {
-      const auto rect = rects[i];
-      const uint16_t fill = active[i] ? selectedControl : control;
-      d.fillRoundRect(rect.x, rect.y, rect.w, rect.h, 12, fill);
-      d.setTextColor(active[i] ? bg : white, fill);
-      drawFitted(labels[i], rect.x + rect.w / 2, rect.y + rect.h / 2, rect.w - 20);
-    }
+    const bool automatic = selection_.mode() == tab5::Mode::Auto;
+    const char* label = selection_.mode() == tab5::Mode::Peek ? peekLabel : "自動";
+    drawBoardButton(tab5::automatic, label, BoardIcon::Auto,
+                    automatic ? selectedControl : control, automatic ? bg : white);
+  }
+
+  void drawControls() {
+    drawAutomaticControl();
+    drawBoardButton(tab5::period5, "5日", BoardIcon::Range,
+                    period_ == 5 ? selectedControl : control, period_ == 5 ? bg : white);
+    drawBoardButton(tab5::period20, "20日", BoardIcon::Range,
+                    period_ == 20 ? selectedControl : control, period_ == 20 ? bg : white);
+    drawBoardButton(tab5::period60, "60日", BoardIcon::Range,
+                    period_ == 60 ? selectedControl : control, period_ == 60 ? bg : white);
+    drawBoardButton(tab5::refresh, "再取得", BoardIcon::Refresh, control, white);
+    const auto rows = tab5::visibleRows(selection_.current(), board_.extraUS);
+    char pageLabel[26];
+    snprintf(pageLabel, sizeof(pageLabel), "比較  %d / %d", page_ + 1, std::max(1, rows.pageCount()));
+    drawBoardButton(tab5::pages, pageLabel, BoardIcon::Compare, control, white);
+    drawBoardButton(tab5::diagnostic, "端末情報", BoardIcon::Info, control, white);
   }
   void drawSetup() {
     auto& d = M5.Display;
     d.fillScreen(bg);
-    d.setTextDatum(0);
+    d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setTextColor(white, bg);
     d.setFont(&fonts::lgfxJapanGothic_32);
     d.drawString("Miruba  初期設定", 32, 40);
@@ -615,7 +647,7 @@ class App {
   void drawSetupStatus() {
     auto& d = M5.Display;
     d.fillRect(32, 382, 1216, 96, bg);
-    d.setTextDatum(0);
+    d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setFont(&fonts::lgfxJapanGothic_20);
     d.setTextColor(muted, bg);
     const bool connected = WiFi.status() == WL_CONNECTED;
@@ -629,10 +661,35 @@ class App {
       d.drawString("NTPで時刻を同期中", 32, 440);
     }
   }
+  void drawSetupClock() {
+    auto& d = M5.Display;
+    d.fillRect(32, 432, 300, 40, bg);
+    d.setTextDatum(lgfx::textdatum_t::top_left);
+    d.setFont(&fonts::lgfxJapanGothic_20);
+    d.setTextColor(muted, bg);
+    struct tm local{};
+    if (synchronizedTime(local)) {
+      char clock[32];
+      snprintf(clock, sizeof(clock), "%02d:%02d:%02d JST", local.tm_hour, local.tm_min, local.tm_sec);
+      d.drawString(clock, 32, 440);
+    } else if (WiFi.status() == WL_CONNECTED) {
+      d.drawString("NTPで時刻を同期中", 32, 440);
+    }
+  }
+  void drawDiagnosticUptime() {
+    auto& d = M5.Display;
+    d.fillRect(32, 106, 500, 32, bg);
+    d.setTextDatum(lgfx::textdatum_t::top_left);
+    d.setFont(&fonts::lgfxJapanGothic_20);
+    d.setTextColor(muted, bg);
+    char line[64];
+    snprintf(line, sizeof(line), "FW 0.1.0   Uptime %lus", static_cast<unsigned long>(millis() / 1000));
+    d.drawString(line, 32, 110);
+  }
   void drawDiagnostic() {
     auto& d = M5.Display;
     d.fillScreen(bg);
-    d.setTextDatum(0);
+    d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setTextColor(white, bg);
     d.setFont(&fonts::lgfxJapanGothic_32);
     d.drawString("Miruba Terminal", 32, 30);
@@ -1455,6 +1512,8 @@ class App {
       d.setRotation(3);
     d.setBrightness(brightness_);
     d.fillScreen(bg);
+    clockLayer_.setColorDepth(16);
+    clockLayer_.createSprite(222, 64);
     WiFi.setPins(GPIO_NUM_12, GPIO_NUM_13, GPIO_NUM_11, GPIO_NUM_10, GPIO_NUM_9, GPIO_NUM_8,
                  GPIO_NUM_15);
     sntp_set_time_sync_notification_cb(onTimeSynchronized);
@@ -1563,7 +1622,9 @@ class App {
     if (networkQueue_ && !touchWasDown_) {
       NetworkMessage* message = nullptr;
       if (xQueueReceive(networkQueue_, &message, 0) == pdTRUE && message) {
+        bool repaint = false;
         if (message->configGeneration == configGeneration_) {
+          repaint = std::strcmp(status_, message->status) != 0 || message->clearBoard;
           strlcpy(status_, message->status, sizeof(status_));
           if (message->clearBoard)
             clearBoard();
@@ -1575,16 +1636,18 @@ class App {
             if (tab5::acceptsBoard(board_, message->board, utc)) {
               auto previous = selection_.current();
               board_ = message->board;
+              repaint = true;
               selection_.market(board_.focus);
               if (previous != selection_.current())
                 page_ = 0;
             } else {
               strlcpy(status_, "BOARD REJECTED", sizeof(status_));
+              repaint = true;
             }
           }
         }
         delete message;
-        if (wifiSettings_.page == WifiSettings::Page::Closed)
+        if (repaint && wifiSettings_.page == WifiSettings::Page::Closed)
           redraw();
       }
     }
@@ -1600,13 +1663,13 @@ class App {
       if (wifiSettings_.page != WifiSettings::Page::Closed)
         return;
       if (!configured_)
-        drawSetupStatus();
+        drawSetupClock();
       else if (diagnostic_)
-        drawDiagnostic();
+        drawDiagnosticUptime();
       else {
-        drawHeader();
+        drawClock();
         if (selection_.mode() == tab5::Mode::Peek)
-          drawControls();
+          drawAutomaticControl();
       }
     }
   }
