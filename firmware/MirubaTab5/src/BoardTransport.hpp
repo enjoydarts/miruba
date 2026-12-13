@@ -101,7 +101,7 @@ inline esp_err_t receive(esp_http_client_event_t* event) {
 } // namespace transport
 
 inline FetchResult fetchApi(const DeviceConfig& config, const char* path, esp_http_client_method_t method,
-                            uint8_t* buffer, size_t capacity) {
+                            uint8_t* buffer, size_t capacity, int timeoutMs = 5000) {
   if (!buffer || capacity == 0 || capacity > 32768 ||
       std::strncmp(config.origin, "https://", 8) != 0 || !path || path[0] != '/' ||
       std::strlen(path) > 256) {
@@ -115,7 +115,7 @@ inline FetchResult fetchApi(const DeviceConfig& config, const char* path, esp_ht
   options.url = url;
   options.method = method;
   options.transport_type = HTTP_TRANSPORT_OVER_SSL;
-  options.timeout_ms = 5000;
+  options.timeout_ms = timeoutMs;
   options.disable_auto_redirect = true;
   options.max_authorization_retries = -1;
   options.event_handler = transport::receive;
@@ -141,10 +141,11 @@ inline FetchResult fetchApi(const DeviceConfig& config, const char* path, esp_ht
   FetchResult result;
   if (headersSet) {
     const int64_t started = esp_timer_get_time();
+    const int64_t connectedDeadline = timeoutMs > 12000 ? int64_t(timeoutMs) * 1000 : 12000000;
     esp_err_t code;
     do {
       code = esp_http_client_perform(client);
-      if (esp_timer_get_time() - started >= (transfer.connected ? 12000000 : 5000000)) {
+      if (esp_timer_get_time() - started >= (transfer.connected ? connectedDeadline : 5000000)) {
         result.error = FetchError::Timeout;
         break;
       }

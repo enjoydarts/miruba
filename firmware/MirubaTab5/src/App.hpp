@@ -20,6 +20,7 @@
 #include "ConfigStore.hpp"
 #include "WifiSettings.hpp"
 #include "Favorites.hpp"
+#include "Weather.hpp"
 #include "generated/Board.hpp"
 #include "generated/Layout.hpp"
 #if MIRUBA_HAS_KEYBOARD
@@ -59,18 +60,22 @@ struct NetworkMessage {
   bool hasFavoriteQuote = false;
   tab5::Quote favoriteQuote{};
   char favoriteName[64]{};
+  bool hasWeather = false;
+  bool weatherFailed = false;
+  WeatherData weather{};
   char status[32]{};
 };
 
 class App {
   enum class WifiWork { Idle, ScanRequested, ScanReady, ScanFailed, JoinRequested, Joined, JoinFailed, Restore };
-  enum class FavoriteWork : uint8_t { None, List, Search, Add, Remove, Quote, BackgroundSummary };
+  enum class FavoriteWork : uint8_t { None, List, Search, Add, Remove, Quote, BackgroundSummary, Weather };
   enum class FavoritePage : uint8_t { Closed, List, Search, Results, Detail };
 
   tab5::Selection selection_;
   tab5::Board board_;
   FavoritesData favorites_{};
   FavoriteSummaryData favoriteSummary_{};
+  WeatherData weather_{};
   FavoritesData tickerResults_{};
   tab5::Quote favoriteQuote_{};
   FavoritePage favoritePage_ = FavoritePage::Closed;
@@ -91,7 +96,11 @@ class App {
   bool favoriteDetailFromBoard_ = false;
   bool favoriteQuoteLoading_ = false;
   bool favoriteQuoteFailed_ = false;
-  enum class DrawLayout : uint8_t { Unknown, Setup, Diagnostic, Board, FavoriteModal, FavoriteDetail, Wifi };
+  bool weatherMode_ = false;
+  bool weatherLoaded_ = false;
+  bool weatherFailed_ = false;
+  std::atomic<bool> weatherVisibleRequested_{false};
+  enum class DrawLayout : uint8_t { Unknown, Setup, Diagnostic, Board, Weather, FavoriteModal, FavoriteDetail, Wifi };
   DrawLayout lastDrawLayout_ = DrawLayout::Unknown;
   M5Canvas clockLayer_{&M5.Display};
   ConfigStore configStore_;
@@ -340,6 +349,11 @@ class App {
     new (&board_) tab5::Board{};
     selection_.reset();
     page_ = 0;
+    weather_ = WeatherData{};
+    weatherLoaded_ = false;
+    weatherFailed_ = false;
+    weatherMode_ = false;
+    weatherVisibleRequested_ = false;
     if (configMutex_)
       xSemaphoreTake(configMutex_, portMAX_DELAY);
     favorites_ = FavoritesData{};
@@ -462,15 +476,35 @@ class App {
     const bool replay = board_.valid && board_.replay;
     drawClock();
 
-    d.fillRoundRect(248, 20, 120, 38, 8, replay ? amber : control);
+    d.fillRoundRect(248, 20, 120, 38, 8, replay && !weatherMode_ ? amber : control);
     d.setTextDatum(lgfx::textdatum_t::middle_center);
     d.setFont(&fonts::lgfxJapanGothic_20);
-    d.setTextColor(replay ? bg : white, replay ? amber : control);
-    drawFitted(replay ? "DEMO" : status_, 308, 39, 110);
-    if (replay && std::strcmp(status_, "ONLINE") != 0) {
+    d.setTextColor(replay && !weatherMode_ ? bg : white, replay && !weatherMode_ ? amber : control);
+    drawFitted(weatherMode_ ? "相場" : "天気", 308, 39, 110);
+    if (!weatherMode_ && replay && std::strcmp(status_, "ONLINE") != 0) {
       d.setFont(&fonts::lgfxJapanGothic_16);
       d.setTextColor(amber, bg);
       drawFitted("更新停止", 308, 68, 110);
+    }
+    if (weatherMode_) {
+      d.fillRect(389, 0, 479, 80, bg);
+      d.setTextDatum(lgfx::textdatum_t::middle_left);
+      d.setFont(&fonts::lgfxJapanGothic_24);
+      d.setTextColor(white, bg);
+      drawFitted("天気予報", 402, 39, 270);
+      d.setFont(&fonts::lgfxJapanGothic_16);
+      d.setTextColor(muted, bg);
+      const char* label = weather_.location[0] ? weather_.location : "現在地";
+      drawFitted(label, 672, 39, 190);
+      d.fillRect(888, 0, 368, 80, bg);
+      d.setTextDatum(lgfx::textdatum_t::top_left);
+      d.setFont(&fonts::lgfxJapanGothic_20);
+      d.setTextColor(muted, bg);
+      d.drawString("予報", 908, 10);
+      d.setFont(&fonts::lgfxJapanGothic_24);
+      d.setTextColor(white, bg);
+      drawFitted(weather_.jma.valid ? "気象庁" : "Open-Meteo", 908, 40, 320);
+      return;
     }
     drawMarketStatus("東京", board_.jp, 389, 174);
     drawMarketStatus("米国", board_.us, 576, 290);
@@ -747,6 +781,157 @@ class App {
     }
   }
 
+  static const char* weatherDescription(int code) {
+    if (code == 0) return "快晴";
+    if (code == 1) return "晴れ";
+    if (code <= 3) return "くもり";
+    if (code == 45 || code == 48) return "霧";
+    if (code == 51 || code == 53 || code == 55 || code == 56 || code == 57) return "霧雨";
+    if (code == 61 || code == 63 || code == 65 || code == 66 || code == 67) return "雨";
+    if (code == 71 || code == 73 || code == 75 || code == 77) return "雪";
+    if (code == 80 || code == 81 || code == 82) return "にわか雨";
+    if (code == 85 || code == 86) return "にわか雪";
+    if (code == 95 || code == 96 || code == 99) return "雷雨";
+    return "天気情報";
+  }
+
+  void drawWeather() {
+    auto& d = M5.Display;
+    d.fillRect(24, 88, 1232, 536, bg);
+    if (!weatherLoaded_) {
+      d.setTextDatum(lgfx::textdatum_t::middle_center);
+      d.setFont(&fonts::lgfxJapanGothic_32);
+      d.setTextColor(weatherFailed_ ? amber : muted, bg);
+      d.drawString(weatherFailed_ ? "天気を取得できません" : "天気を取得しています", 640, 332);
+      return;
+    }
+
+    d.setTextDatum(lgfx::textdatum_t::top_left);
+    d.setFont(&fonts::lgfxJapanGothic_20);
+    d.setTextColor(weather_.status == WeatherData::Status::Unavailable ? amber : muted, bg);
+    const char* state = weatherFailed_ ? "再取得に失敗。前回の情報を表示中" :
+                        weather_.status == WeatherData::Status::Ok ? "最新" :
+                        weather_.status == WeatherData::Status::Partial ? "一部の情報を表示中" : "取得できません";
+    d.drawString(state, 40, 89);
+    if (weather_.hasLocation) {
+      char observed[32], observedLabel[64];
+      epochText(weather_.observedAtEpoch, observed, sizeof(observed));
+      snprintf(observedLabel, sizeof(observedLabel), "位置確認 %s JST", observed);
+      d.setTextDatum(lgfx::textdatum_t::top_right);
+      d.setTextColor(muted, bg);
+      d.drawString(observedLabel, 1238, 89);
+    }
+
+    d.fillRoundRect(40, 122, 438, 166, 14, panel);
+    d.setTextDatum(lgfx::textdatum_t::top_left);
+    d.setFont(&fonts::lgfxJapanGothic_20);
+    d.setTextColor(muted, panel);
+    drawFitted(weather_.location[0] ? weather_.location : "現在地", 60, 140, 390);
+    if (weather_.current.valid) {
+      char temperature[24], humidity[32];
+      snprintf(temperature, sizeof(temperature), "%d°", weather_.current.temperatureC);
+      snprintf(humidity, sizeof(humidity), "湿度 %d%%", weather_.current.humidityPct);
+      d.setFont(&fonts::lgfxJapanGothic_40);
+      d.setTextColor(white, panel);
+      drawFitted(temperature, 60, 173, 220);
+      d.setFont(&fonts::lgfxJapanGothic_24);
+      d.setTextColor(blue, panel);
+      drawFitted(weatherDescription(weather_.current.weatherCode), 286, 189, 166);
+      d.setFont(&fonts::lgfxJapanGothic_20);
+      d.setTextColor(muted, panel);
+      d.drawString(humidity, 60, 250);
+    } else {
+      d.setFont(&fonts::lgfxJapanGothic_24);
+      d.setTextColor(muted, panel);
+      d.drawString("現在の気象情報なし", 60, 199);
+    }
+
+    d.fillRoundRect(500, 122, 738, 166, 14, panel);
+    d.setTextDatum(lgfx::textdatum_t::top_left);
+    d.setFont(&fonts::lgfxJapanGothic_20);
+    d.setTextColor(blue, panel);
+    d.drawString("気象庁の地域予報", 522, 138);
+    if (weather_.jma.valid) {
+      char issuedTime[32], issued[48];
+      epochText(weather_.jma.issuedAtEpoch, issuedTime, sizeof(issuedTime));
+      snprintf(issued, sizeof(issued), "発表 %s JST", issuedTime);
+      d.setFont(&fonts::lgfxJapanGothic_16);
+      d.setTextColor(muted, panel);
+      drawFitted(weather_.jma.area, 522, 171, 370);
+      d.setTextDatum(lgfx::textdatum_t::top_right);
+      drawFitted(issued, 1212, 171, 300);
+      d.setFont(&fonts::lgfxJapanGothic_24);
+      d.setTextColor(white, panel);
+      d.setTextDatum(lgfx::textdatum_t::top_left);
+      drawClipped(weather_.jma.forecast, 522, 207, 690);
+    } else {
+      d.setFont(&fonts::lgfxJapanGothic_24);
+      d.setTextColor(muted, panel);
+      d.drawString("地域予報を取得できません", 522, 203);
+    }
+
+    d.setTextDatum(lgfx::textdatum_t::top_left);
+    d.setFont(&fonts::lgfxJapanGothic_20);
+    d.setTextColor(white, bg);
+    d.drawString("時間ごとの予報  Open-Meteo", 40, 304);
+    if (weather_.hourlyCount) {
+      const int cardWidth = 288;
+      for (uint8_t i = 0; i < weather_.hourlyCount; ++i) {
+        const int row = i / 4;
+        const int column = i % 4;
+        const int x = 40 + column * 300;
+        const int y = 338 + row * 88;
+        const auto& hour = weather_.hourly[i];
+        d.fillRoundRect(x, y, cardWidth, 76, 10, panel);
+        char timeLabel[8], temperature[20], precipitation[24];
+        snprintf(timeLabel, sizeof(timeLabel), "%.*s", 5, hour.time + 11);
+        snprintf(temperature, sizeof(temperature), "%d°", hour.temperatureC);
+        snprintf(precipitation, sizeof(precipitation), "降水 %d%%", hour.precipitationPct);
+        d.setTextDatum(lgfx::textdatum_t::top_left);
+        d.setFont(&fonts::lgfxJapanGothic_20);
+        d.setTextColor(muted, panel);
+        d.drawString(timeLabel, x + 14, y + 11);
+        d.setFont(&fonts::lgfxJapanGothic_24);
+        d.setTextColor(white, panel);
+        d.drawString(temperature, x + 83, y + 9);
+        d.setFont(&fonts::lgfxJapanGothic_16);
+        d.setTextColor(blue, panel);
+        drawFitted(weatherDescription(hour.weatherCode), x + 154, y + 15, 118);
+        d.setTextColor(muted, panel);
+        d.drawString(precipitation, x + 14, y + 47);
+      }
+    } else {
+      d.setFont(&fonts::lgfxJapanGothic_20);
+      d.setTextColor(muted, bg);
+      d.drawString("時間予報はありません", 40, 344);
+    }
+
+    d.setFont(&fonts::lgfxJapanGothic_20);
+    d.setTextColor(white, bg);
+    d.drawString("日ごとの予報  Open-Meteo", 40, 522);
+    for (uint8_t i = 0; i < weather_.dailyCount; ++i) {
+      const int x = 40 + i * 240;
+      const auto& day = weather_.daily[i];
+      d.fillRoundRect(x, 554, 228, 54, 9, panel);
+      char dateText[8], temperatures[32], precipitation[20];
+      snprintf(dateText, sizeof(dateText), "%c%c/%c%c", day.date[5], day.date[6], day.date[8], day.date[9]);
+      snprintf(temperatures, sizeof(temperatures), "%d° / %d°", day.minC, day.maxC);
+      snprintf(precipitation, sizeof(precipitation), "%d%%", day.precipitationPct);
+      d.setTextDatum(lgfx::textdatum_t::top_left);
+      d.setFont(&fonts::lgfxJapanGothic_16);
+      d.setTextColor(muted, panel);
+      d.drawString(dateText, x + 12, 561);
+      d.setFont(&fonts::lgfxJapanGothic_20);
+      d.setTextColor(white, panel);
+      d.drawString(temperatures, x + 70, 559);
+      d.setFont(&fonts::lgfxJapanGothic_16);
+      d.setTextColor(blue, panel);
+      drawFitted(weatherDescription(day.weatherCode), x + 12, 584, 120);
+      d.setTextColor(muted, panel);
+      d.drawString(precipitation, x + 166, 584);
+    }
+  }
+
   void drawFavoritesPage() {
     auto& d = M5.Display;
     d.fillRect(24, 96, 1232, 520, bg);
@@ -936,6 +1121,17 @@ class App {
     drawBoardButton(tab5::favorites, "お気に入り", BoardIcon::Star, control, white);
     drawBoardButton(tab5::diagnostic, "端末情報", BoardIcon::Info, control, white);
   }
+
+  void drawWeatherControls() {
+    auto& d = M5.Display;
+    d.fillRect(24, 630, 1232, 80, bg);
+    drawBoardButton(tab5::automatic, "相場へ", BoardIcon::Back, control, white);
+    drawBoardButton(tab5::refresh, "天気を更新", BoardIcon::Refresh, control, white);
+    d.setTextDatum(lgfx::textdatum_t::middle_right);
+    d.setFont(&fonts::lgfxJapanGothic_16);
+    d.setTextColor(muted, bg);
+    d.drawString("Open-Meteo / 気象庁", 1238, 673);
+  }
   void drawSetup() {
     auto& d = M5.Display;
     d.fillScreen(bg);
@@ -1039,6 +1235,7 @@ class App {
   void redraw() {
     DrawLayout layout = wifiSettings_.page != WifiSettings::Page::Closed ? DrawLayout::Wifi :
                         !configured_ ? DrawLayout::Setup : diagnostic_ ? DrawLayout::Diagnostic :
+                        weatherMode_ ? DrawLayout::Weather :
                         favoritePage_ == FavoritePage::Detail ? DrawLayout::FavoriteDetail :
                         favoritePage_ != FavoritePage::Closed ? DrawLayout::FavoriteModal : DrawLayout::Board;
     if (layout != lastDrawLayout_) {
@@ -1055,6 +1252,12 @@ class App {
     }
     if (diagnostic_) {
       drawDiagnostic();
+      return;
+    }
+    if (weatherMode_) {
+      drawHeader();
+      drawWeather();
+      drawWeatherControls();
       return;
     }
     if (favoritePage_ == FavoritePage::Detail) {
@@ -1274,9 +1477,11 @@ class App {
     if (xQueueReceive(queue, &previous, 0) == pdTRUE) {
       if (previous) {
         const bool hasNewFavoriteResult = next->hasFavorites || next->hasFavoriteQuote ||
-                                          next->hasFavoriteSummary || next->favoriteRequestResult;
+                                          next->hasFavoriteSummary || next->favoriteRequestResult ||
+                                          next->hasWeather || next->weatherFailed;
         const bool hasPreviousFavoriteResult = previous->hasFavorites || previous->hasFavoriteQuote ||
-                                               previous->hasFavoriteSummary || previous->favoriteRequestResult;
+                                               previous->hasFavoriteSummary || previous->favoriteRequestResult ||
+                                               previous->hasWeather || previous->weatherFailed;
         if (!hasNewFavoriteResult && hasPreviousFavoriteResult &&
             next->configGeneration == previous->configGeneration) {
           next->hasFavorites = previous->hasFavorites;
@@ -1289,6 +1494,9 @@ class App {
           next->favorites = previous->favorites;
           next->favoriteRequestResult = previous->favoriteRequestResult;
           next->favoriteGeneration = previous->favoriteGeneration;
+          next->hasWeather = previous->hasWeather;
+          next->weatherFailed = previous->weatherFailed;
+          next->weather = previous->weather;
         }
         if (!next->hasBoard && previous->hasBoard) {
           next->hasBoard = true;
@@ -1648,6 +1856,13 @@ class App {
     refreshRequested_ = true;
   }
 
+  void requestWeatherWork() {
+    favoriteRequestGeneration_.fetch_add(1);
+    favoriteWork_ = FavoriteWork::Weather;
+    favoriteWorkRequested_ = FavoriteWork::Weather;
+    refreshRequested_ = true;
+  }
+
   void performFavoriteWork(const DeviceConfig& config, NetworkMessage& message,
                            uint8_t* response, uint32_t generation, bool replay,
                            uint32_t& doNotSendBefore) {
@@ -1678,6 +1893,9 @@ class App {
       case FavoriteWork::BackgroundSummary:
         strlcpy(path, "/v1/favorites/summary", sizeof(path));
         break;
+      case FavoriteWork::Weather:
+        strlcpy(path, "/v1/weather", sizeof(path));
+        break;
       case FavoriteWork::Search: {
         size_t at = strlcpy(path, "/v1/tickers?q=", sizeof(path));
         for (const char* c = query; *c && at + 4 < sizeof(path); ++c) {
@@ -1706,12 +1924,15 @@ class App {
       default:
         return;
     }
-    auto result = fetchApi(config, path, method, response, 32768);
+    auto result = fetchApi(config, path, method, response, 32768,
+                           work == FavoriteWork::Weather ? 18000 : 5000);
     message.configGeneration = generation;
     message.favoriteGeneration = favoriteGeneration;
     message.hasFavorites = false;
     message.hasFavoriteSummary = false;
     message.hasFavoriteQuote = false;
+    message.hasWeather = false;
+    message.weatherFailed = false;
     message.retryAfter = 0;
     message.favoriteResultType = static_cast<uint8_t>(work);
     message.favoriteRequestResult = true;
@@ -1745,13 +1966,29 @@ class App {
       }
       strlcpy(message.status, result.status == 404 ? "TICKER NOT FOUND" :
               result.status == 429 ? "RATE LIMITED" : "FAVORITES ERROR", sizeof(message.status));
+      if (work == FavoriteWork::Weather) {
+        message.weatherFailed = true;
+        message.favoriteRequestResult = true;
+        strlcpy(message.status, result.status == 429 ? "WEATHER RATE LIMITED" : "WEATHER ERROR",
+                sizeof(message.status));
+        report(message, message.status, networkQueue_);
+        message.weatherFailed = false;
+        message.favoriteRequestResult = false;
+        return;
+      }
       report(message, message.status, networkQueue_);
       message.favoriteRequestResult = false;
       return;
     }
     const char* json = reinterpret_cast<const char*>(response);
     bool valid = false;
-    if (work == FavoriteWork::BackgroundSummary) {
+    if (work == FavoriteWork::Weather) {
+      valid = parseWeather(json, result.length, message.weather);
+      message.hasWeather = valid;
+      message.weatherFailed = !valid;
+      message.favoriteRequestResult = true;
+      if (!valid) strlcpy(message.status, "WEATHER BAD RESPONSE", sizeof(message.status));
+    } else if (work == FavoriteWork::BackgroundSummary) {
       valid = parseFavoriteSummary(json, result.length, message.favoriteSummary, message.favorites);
       message.hasFavoriteSummary = valid;
       message.hasFavorites = valid;
@@ -1767,10 +2004,14 @@ class App {
                                  message.favoriteQuote);
       message.hasFavoriteQuote = valid;
     }
-    report(message, valid ? "ONLINE" : "BAD FAVORITES", networkQueue_);
+    report(message, valid ? (work == FavoriteWork::Weather ? "WEATHER ONLINE" : "ONLINE") :
+                           (work == FavoriteWork::Weather ? "WEATHER BAD RESPONSE" : "BAD FAVORITES"),
+           networkQueue_);
     message.hasFavorites = false;
     message.hasFavoriteSummary = false;
     message.hasFavoriteQuote = false;
+    message.hasWeather = false;
+    message.weatherFailed = false;
     message.favoriteRequestResult = false;
   }
 
@@ -1785,6 +2026,7 @@ class App {
     bool authPaused = false;
     uint32_t doNotSendBefore = 0;
     uint32_t lastRequestStarted = 0;
+    uint32_t lastWeatherRequest = 0;
     bool replayMode = false;
     bool summaryPending = true;
     static NetworkMessage message;
@@ -1876,15 +2118,30 @@ class App {
         waitForWifiWork(1000);
         continue;
       }
+      if (weatherVisibleRequested_.load() && favoriteWorkRequested_.load() == FavoriteWork::None) {
+        const uint32_t elapsed = lastWeatherRequest ? millis() - lastWeatherRequest : 900000;
+        if (elapsed >= 900000) {
+          FavoriteWork expected = FavoriteWork::None;
+          favoriteWorkRequested_.compare_exchange_strong(expected, FavoriteWork::Weather);
+          continue;
+        }
+        const uint32_t waitStarted = millis();
+        while (weatherVisibleRequested_.load() && favoriteWorkRequested_.load() == FavoriteWork::None &&
+               wifiWork_ == WifiWork::Idle && millis() - waitStarted < 900000 - elapsed)
+          vTaskDelay(pdMS_TO_TICKS(100));
+        continue;
+      }
       if (lastRequestStarted && millis() - lastRequestStarted < 5000) {
         vTaskDelay(pdMS_TO_TICKS(100));
         continue;
       }
       lastRequestStarted = millis();
       if (favoriteWorkRequested_.load() != FavoriteWork::None) {
+        const FavoriteWork pending = favoriteWorkRequested_.load();
+        if (pending == FavoriteWork::Weather) lastWeatherRequest = millis();
         performFavoriteWork(deviceConfig, message, response, generation, replayMode, doNotSendBefore);
         refreshRequested_ = false;
-        if (summaryPending) {
+        if (summaryPending && !weatherVisibleRequested_.load()) {
           FavoriteWork expected = FavoriteWork::None;
           if (favoriteWorkRequested_.compare_exchange_strong(expected, FavoriteWork::BackgroundSummary))
             summaryPending = false;
@@ -2120,6 +2377,21 @@ class App {
       }
       return;
     }
+    if (tab5::Rect{248, 20, 120, 38}.has(x, y) && !diagnostic_) {
+      weatherMode_ = !weatherMode_;
+      weatherVisibleRequested_ = weatherMode_;
+      favoritePage_ = FavoritePage::Closed;
+      favoriteViewing_ = false;
+      favoriteViewingRequested_ = false;
+      if (weatherMode_) {
+        weatherFailed_ = false;
+        requestWeatherWork();
+      } else {
+        refreshRequested_ = true;
+      }
+      redraw();
+      return;
+    }
     if (favoritePage_ != FavoritePage::Closed) {
       handleFavoritesTap(x, y);
       return;
@@ -2147,6 +2419,20 @@ class App {
     auto target = tab5::hit(x, y);
     if (target.hit == tab5::Hit::None)
       return;
+    if (weatherMode_) {
+      if (target.hit == tab5::Hit::Auto) {
+        weatherMode_ = false;
+        weatherVisibleRequested_ = false;
+        refreshRequested_ = true;
+      } else if (target.hit == tab5::Hit::Refresh) {
+        weatherFailed_ = false;
+        requestWeatherWork();
+      } else if (target.hit == tab5::Hit::Diagnostic) {
+        diagnostic_ = true;
+      }
+      redraw();
+      return;
+    }
     selection_.interact(now);
     switch (target.hit) {
       case tab5::Hit::FX:
@@ -2474,6 +2760,17 @@ class App {
           const auto favoriteResult = static_cast<FavoriteWork>(message->favoriteResultType);
           const bool favoriteResponseCurrent =
               message->favoriteGeneration == favoriteRequestGeneration_.load();
+          if (favoriteResponseCurrent && favoriteResult == FavoriteWork::Weather) {
+            if (message->hasWeather) {
+              weather_ = message->weather;
+              weatherLoaded_ = true;
+              weatherFailed_ = false;
+            } else if (message->weatherFailed) {
+              weatherFailed_ = true;
+            }
+            favoriteWork_ = FavoriteWork::None;
+            repaint = repaint || weatherMode_;
+          }
           const bool favoritesRequestStillVisible =
               favoriteResult == FavoriteWork::BackgroundSummary ||
               (favoriteResult == FavoriteWork::List && favoritePage_ == FavoritePage::List) ||

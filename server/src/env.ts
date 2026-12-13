@@ -11,4 +11,9 @@ export interface Env {
   MARKET_JQ_REQUESTS_DAY?: string;
   EODHD_API_TOKEN?: string;
   JQUANTS_API_KEY?: string;
+  WEATHER_DEVICE_ID?: string;
+  VISTINK_LOCATION_ORIGIN?: string;
+  VISTINK_LOCATION_READ_TOKEN?: string;
+  JMA_OFFICE_CODE?: string;
+  JMA_AREA_CODE?: string;
 }

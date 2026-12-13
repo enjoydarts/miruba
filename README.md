@@ -1,6 +1,6 @@
 # Miruba
 
-Miruba turns an M5Stack Tab5 into a desk display for Japanese and US markets. A Cloudflare Worker serves compact market snapshots and runs scheduled market-data collection. Cloudflare D1 stores device registrations, collection state, and the prepared board. The device displays prices, observation times, and daily charts. Its touch interface supports automatic market selection, manual selection, pinning, and a per-device ticker watchlist.
+Miruba turns an M5Stack Tab5 into a desk display for Japanese and US markets and local weather. A Cloudflare Worker serves compact market snapshots and runs scheduled market-data collection. Cloudflare D1 stores device registrations, collection state, and the prepared board. The device displays prices, observation times, and daily charts. Its touch interface supports automatic market selection, manual selection, pinning, and a per-device ticker watchlist. The weather view combines point forecasts from Open-Meteo with forecasts from the Japan Meteorological Agency.
 
 ![Miruba display design with synthetic data](docs/display.svg)
 

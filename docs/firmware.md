@@ -69,6 +69,12 @@ Open a saved ticker to view its latest available price, change from the previous
 
 On the market board, **Comparison** (比較) cycles through index pages and then saved ticker pages. Both use the same row layout for price, change from the previous close, and quote time. The saved ticker list also shows price and change. Tap a right-hand row to open its quote in the main panel. When a different favorite is selected, the new ticker is shown while its price and chart load. Long names are shortened with an ellipsis to preserve the text size.
 
+## Weather
+
+Use the **Weather** (天気) control to switch from the market board. The weather page shows current conditions, the next several hours, and a five-day outlook from Open-Meteo. When a matching Japanese forecast area is available, the page also shows the Japan Meteorological Agency forecast and issue time. Select **Market** (相場) to return to the market board.
+
+The page refreshes every 15 minutes while it is open. Use **Refresh weather** (天気を更新) to request the latest snapshot from the Worker. The Worker uses a recent location shared by the deployment operator. See [live weather configuration](operations.md#live-weather-configuration) for setup.
+
 ## Provision over USB
 
 The device needs a reachable HTTPS origin, a trusted TLS certificate, an issued device token, and a 2.4 GHz Wi-Fi network. Register the hostname and optional port, for example `https://miruba.example.com:8443`. The firmware appends `/v1/board`.

@@ -2,6 +2,7 @@ import { favoriteQuote, loadBoard, replayNames } from "./board.ts";
 import { addFavorite, favoriteDetails, favoriteItems, favoriteJobSymbol, getFavorite, readFavoriteCache, readFavoriteCaches, removeFavorite, searchFavorites } from "./favorites.ts";
 import type { D1Database } from "./database.ts";
 import type { Env } from "./env.ts";
+import { getWeather } from "./weather.ts";
 
 const encoder = new TextEncoder();
 const limit = 32768;
@@ -91,12 +92,13 @@ export async function serve(request: Request, env: Env, ctx: ExecutionContext) {
   const searchRoute = path === "/v1/tickers";
   const listRoute = path === "/v1/favorites";
   const summaryRoute = path === "/v1/favorites/summary";
+  const weatherRoute = path === "/v1/weather";
   const favoriteMatch = /^\/v1\/favorites\/([^/]+)$/.exec(path);
   if (path !== "/healthz" && path !== "/readyz" && path !== "/v1/board" &&
-      !searchRoute && !listRoute && !summaryRoute && !favoriteMatch) {
+      !searchRoute && !listRoute && !summaryRoute && !weatherRoute && !favoriteMatch) {
     return failure(404, "not_found");
   }
-  const allowedMethod = path === "/v1/board" || searchRoute || listRoute || summaryRoute ? "GET" : null;
+  const allowedMethod = path === "/v1/board" || searchRoute || listRoute || summaryRoute || weatherRoute ? "GET" : null;
   if (allowedMethod && request.method !== allowedMethod && !(favoriteMatch && !summaryRoute && ["PUT", "DELETE"].includes(request.method))) {
     return failure(405, "method_not_allowed", { Allow: allowedMethod });
   }
@@ -171,6 +173,7 @@ export async function serve(request: Request, env: Env, ctx: ExecutionContext) {
           day: result.day, as_of: result.as_of };
       }) });
     }
+    if (weatherRoute) return json(await getWeather(request.url, env, deviceId));
     if (favoriteMatch) {
       let ticker: string;
       try { ticker = decodeURIComponent(favoriteMatch[1]).toUpperCase(); }

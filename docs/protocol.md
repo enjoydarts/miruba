@@ -17,6 +17,12 @@ Send mutation requests without a body. The favorite `quote` uses the same price 
 
 The summary returns `{items:[{ticker,name,price_e4,change_bp,kind,quality,day,as_of}]}` in saved-list order, with up to 32 items. It uses the same close selection and quote timestamps as the individual quote endpoint. The Worker reads stored quotes to serve both endpoints.
 
+## Weather
+
+`GET /v1/weather` uses the same device authentication, request limits, and HTTP framing as the market board. Send an empty GET with no query parameters. The response contains Open-Meteo current conditions, up to eight hourly forecasts and five daily forecasts, and a textual Japan Meteorological Agency forecast when a matching area is available. Hourly times are local to the forecast location. The location observation and JMA issue timestamps include a UTC offset.
+
+The status is `ok` when both weather sources are available, `partial` when one is available, or `unavailable` when neither is available. Missing sections are null or empty arrays. A live installation supplies a location to one configured device. Responses include the time of the location observation and may include a locality name. Replay supplies synthetic data.
+
 ## Built-in market board
 
 Devices retrieve `GET /v1/board` with `Authorization: Bearer <token>`. The token encodes 32 random bytes using unpadded Base64URL. An optional `X-Tab5-Firmware` header contains 1–40 ASCII letters, digits, or characters from `._+-`. The endpoint accepts a GET with an empty body and no query string. A successful response is compact UTF-8 JSON with an explicit `Content-Length`, a 32,768-byte limit, and `Cache-Control: private, no-store, no-transform`. Send `Accept-Encoding: identity`. The [OpenAPI schema](../contracts/openapi.json) specifies wire types.

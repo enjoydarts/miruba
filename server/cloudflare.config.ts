@@ -42,6 +42,16 @@ export default defineConfig(({ mode }) => {
         MARKET_JQ_REQUESTS_DAY: bindings.text(jqRequests),
         EODHD_API_TOKEN: !paused && Number(eodUnits) > 0 ? bindings.secret() : undefined,
         JQUANTS_API_KEY: !paused && Number(jqRequests) > 0 ? bindings.secret() : undefined,
+        WEATHER_DEVICE_ID: live && process.env.WEATHER_DEVICE_ID
+          ? bindings.text(process.env.WEATHER_DEVICE_ID) : undefined,
+        VISTINK_LOCATION_ORIGIN: live && process.env.VISTINK_LOCATION_ORIGIN
+          ? bindings.text(process.env.VISTINK_LOCATION_ORIGIN) : undefined,
+        VISTINK_LOCATION_READ_TOKEN: live && process.env.VISTINK_LOCATION_ORIGIN && process.env.WEATHER_DEVICE_ID
+          ? bindings.secret() : undefined,
+        JMA_OFFICE_CODE: live && process.env.JMA_OFFICE_CODE
+          ? bindings.text(process.env.JMA_OFFICE_CODE) : undefined,
+        JMA_AREA_CODE: live && process.env.JMA_AREA_CODE
+          ? bindings.text(process.env.JMA_AREA_CODE) : undefined,
       },
     },
   };

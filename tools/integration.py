@@ -128,7 +128,27 @@ def favorites_roundtrip(port, token):
     print("Worker replay ticker search, favorite mutations, summary and quote HTTP framing: OK")
 
 
-def max_live_board(env, state, folder, decoder):
+def weather_replay(port, token, decoder):
+    path = "/v1/weather"
+    expect(port, path, 401)
+    expect(port, path + "?latitude=0", 400, token)
+    expect(port, path, 405, token, "POST")
+    body = expect(port, path, 200, token)
+    data = json.loads(body)
+    Draft202012Validator(
+        {"components": CONTRACT["components"], "$ref": "#/components/schemas/Weather"},
+        format_checker=FormatChecker(),
+    ).validate(data)
+    assert data["status"] == "ok", data
+    assert data["current"] and data["hourly"] and data["daily"] and data["jma"]
+    subprocess.run([decoder], input=body, check=True)
+    data["hourly"][0]["time"] = "2026-12-13T25:00"
+    invalid = json.dumps(data).encode()
+    assert subprocess.run([decoder], input=invalid, capture_output=True).returncode == 1
+    print("Worker synthetic weather, access control and HTTP framing: OK")
+
+
+def max_live_board(env, state, folder, decoder, weather_decoder):
     live = dict(env, MARKET_COLLECTION_PAUSED="true", MARKET_EXTRA_US="true",
                 EODHD_API_TOKEN="synthetic-no-upstream")
     cli(live, str(CF), "d1", "migrations", "apply", LIVE_ID, "--local", "--mode", "live",
@@ -153,6 +173,11 @@ def max_live_board(env, state, folder, decoder):
     cli(live, "node", str(seed), stdin=fixture)
     token = admin(live, "devices", "add", "--mode", "live", "--label", "integration-live")
     with worker(live, mode="live") as port:
+        weather_body = expect(port, "/v1/weather", 200, token)
+        weather = json.loads(weather_body)
+        assert weather == {"version": 1, "status": "unavailable", "location": None,
+                           "current": None, "hourly": [], "daily": [], "jma": None}
+        subprocess.run([weather_decoder], input=weather_body, check=True)
         body = expect(port, "/v1/board", 200, token)
         assert len(body) <= 32768
         model = json.loads(body)
@@ -170,7 +195,8 @@ def max_live_board(env, state, folder, decoder):
 def main():
     # No production settings, keys, or system proxy are needed for the replay runs.
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("MARKET_", "MIRUBA_", "EODHD_", "JQUANTS_", "CLOUDFLARE_"))}
+           if not k.startswith(("MARKET_", "MIRUBA_", "EODHD_", "JQUANTS_", "CLOUDFLARE_",
+                                "WEATHER_", "VISTINK_", "JMA_", "OPEN_METEO_"))}
     env["CLOUDFLARE_SEND_METRICS"] = "false"
     with tempfile.TemporaryDirectory(prefix="miruba-d1-integration-") as tmp:
         folder = Path(tmp)
@@ -190,6 +216,11 @@ def main():
             os.getenv("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
             str(ROOT / "tools/decode_board.cpp"), "-o", str(decoder),
         ], check=True)
+        weather_decoder = folder / "decode-weather"
+        subprocess.run([
+            os.getenv("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
+            str(ROOT / "tools/decode_weather.cpp"), "-o", str(weather_decoder),
+        ], check=True)
 
         for scene in SCENES:
             scene_env = dict(env, MARKET_REPLAY=scene)
@@ -208,6 +239,8 @@ def main():
                 assert decoded.startswith(f"{board['focus']}, ")
                 if scene == "morning":
                     favorites_roundtrip(port, favorites_token)
+                    time.sleep(1.05)
+                    weather_replay(port, favorites_token, weather_decoder)
                 if scene == "tokyo":
                     assert decoded.splitlines() == [
                         "N225, 52,364.00, +0.30% mode=replay", "selected=TOPX",
@@ -224,7 +257,7 @@ def main():
                     admin(env, "devices", "revoke", "--id", device_id)
                     expect(port, "/v1/board", 401, scene_token)
                 print(f"Worker replay {scene}: OK")
-        max_live_board(env, state, folder, decoder)
+        max_live_board(env, state, folder, decoder, weather_decoder)
 
 
 if __name__ == "__main__":

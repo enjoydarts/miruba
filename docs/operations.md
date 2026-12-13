@@ -79,6 +79,14 @@ After approval for the real account, prepare the live configuration from `server
 The configuration declares one live Cron at `* * * * *`, the dedicated D1 binding, and an optional Custom Domain for the API hostname. The local replay mode declares neither a Cron nor a Custom Domain. [Cloudflare project configuration](https://developers.cloudflare.com/cf/projects/cloudflare-config/) · [Workers Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)
 
 
+## Live weather configuration
+
+Weather replay uses synthetic data. For live weather, set `WEATHER_DEVICE_ID` to the Miruba device ID that should receive the forecast and `VISTINK_LOCATION_ORIGIN` to the HTTPS origin of your Vistink installation. Vistink must provide its authenticated `GET /v1/location` endpoint. Configure a dedicated read credential on Vistink and supply its matching bearer token to Miruba as the `VISTINK_LOCATION_READ_TOKEN` Workers Secret. Use a dedicated credential distinct from your Vistink device and location-write tokens.
+
+The Worker uses a position observed within the last 24 hours. It rounds latitude and longitude to two decimal places for Open-Meteo and resolves Japanese or romanized locality names against JMA's forecast area hierarchy. Operators with a fixed Japanese forecast region can set both `JMA_OFFICE_CODE` and `JMA_AREA_CODE` to explicitly select its JMA forecast. Leave these unset for a location that moves between regions. The authenticated weather response carries weather data, an optional locality, and the location observation time. Enable this integration only for a device authorized to display that location.
+
+The default Open-Meteo API is for non-commercial use. Display attribution to Open-Meteo and the Japan Meteorological Agency on the weather view. Miruba selects and formats the JMA regional forecast text for display. [Open-Meteo API terms](https://open-meteo.com/en/terms) · [JMA regional forecasts](https://www.jma.go.jp/bosai/forecast/) · [JMA data terms](https://www.jma.go.jp/jma/kishou/info/coment.html)
+
 ## Secrets, migration, and database care
 
 Use Workers Secrets for `EODHD_API_TOKEN` and `JQUANTS_API_KEY`; do not store keys in source, ordinary variables, command-line arguments, fixtures, or diagnostics. Remote secrets and database commands must target a named live resource explicitly. Never run a local admin command against live mode by accident.
