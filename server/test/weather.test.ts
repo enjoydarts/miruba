@@ -35,8 +35,10 @@ describe("weather API", () => {
     vi.spyOn(Date, "now").mockReturnValue(now);
     const owner = await device();
     const other = await device();
-    const upstream = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const url = new URL(String(input));
+    const upstream = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, options) => {
+      const request = new Request(input, options);
+      expect(request.redirect).toBe("manual");
+      const url = new URL(request.url);
       if (url.hostname === "vistink.example") return json({
         latitude: 35.6895, longitude: 139.6917, label: "Chiyoda-ku", observedAt: "2026-12-13T02:58:00.123Z",
       });

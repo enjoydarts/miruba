@@ -83,7 +83,7 @@ async function loadHierarchy(fetcher: typeof fetch): Promise<JmaHierarchy | null
   }
   try {
     const response = await fetcher(areaHierarchyUrl, { headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(6000), redirect: "error" });
+      signal: AbortSignal.timeout(6000), redirect: "manual" });
     if (!response.ok) return null;
     const text = await response.text();
     if (new TextEncoder().encode(text).byteLength > maxAreaBytes) return null;

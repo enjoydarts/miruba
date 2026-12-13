@@ -29,7 +29,7 @@ export async function getWeather(requestUrl: string, env: Env, deviceId: string,
   if (env.MARKET_MODE !== "live") return replayWeather();
   if (!env.WEATHER_DEVICE_ID || deviceId !== env.WEATHER_DEVICE_ID) return unavailable();
 
-  const cacheKey = new Request(new URL(`/__internal/weather/${encodeURIComponent(deviceId)}`, requestUrl));
+  const cacheKey = new Request(new URL(`/__internal/weather/v2/${encodeURIComponent(deviceId)}`, requestUrl));
   const cache = typeof caches === "undefined" ? undefined : caches.default;
   if (cache) {
     try {
@@ -113,7 +113,7 @@ async function readLocation(origin: URL, token: string, fetcher: typeof fetch): 
   try {
     const response = await fetcher(new URL("/v1/location", origin), {
       headers: { Accept: "application/json", Authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(6000), redirect: "error",
+      signal: AbortSignal.timeout(6000), redirect: "manual",
     });
     const value = await readJson(response, 8192);
     if (!response.ok || !isRecord(value) || !finite(value.latitude, -90, 90) || !finite(value.longitude, -180, 180) ||
@@ -230,7 +230,7 @@ async function readJma(officeCode: string, forecastAreaCode: string, fetcher: ty
 
 async function fetchJson(url: URL, fetcher: typeof fetch, maximum: number): Promise<unknown> {
   const response = await fetcher(url, { headers: { Accept: "application/json" },
-    signal: AbortSignal.timeout(6000), redirect: "error" });
+    signal: AbortSignal.timeout(6000), redirect: "manual" });
   return readJson(response, maximum);
 }
 
