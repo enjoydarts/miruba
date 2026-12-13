@@ -263,6 +263,49 @@ class App {
   static int drawFitted(const char* text, int x, int y, int width, float preferred = 1.0f) {
     return drawFitted(M5.Display, text, x, y, width, preferred);
   }
+  // Keep labels at the selected font size. Long company names lose their tail
+  // rather than being scaled down until they become unreadable.
+  static int drawClipped(lgfx::LGFXBase& d, const char* text, int x, int y, int width) {
+    if (!text || width <= 0) return 0;
+    d.setTextSize(1);
+    const int fullWidth = d.textWidth(text);
+    if (fullWidth <= width) {
+      const int advance = d.drawString(text, x, y);
+      d.setTextSize(1);
+      return advance;
+    }
+
+    constexpr char suffix[] = "...";
+    const int suffixWidth = d.textWidth(suffix);
+    if (suffixWidth > width) return 0;
+    char clipped[96]{};
+    size_t used = 0;
+    const auto* c = reinterpret_cast<const unsigned char*>(text);
+    const size_t length = std::strlen(text);
+    size_t offset = 0;
+    while (offset < length) {
+      size_t count = c[offset] < 0x80 ? 1 : (c[offset] & 0xE0) == 0xC0 ? 2 :
+                     (c[offset] & 0xF0) == 0xE0 ? 3 : (c[offset] & 0xF8) == 0xF0 ? 4 : 1;
+      if (offset + count > length) break;
+      bool valid = true;
+      for (size_t i = 1; i < count; ++i)
+        if ((c[offset + i] & 0xC0) != 0x80) valid = false;
+      if (!valid) count = 1;
+      if (used + count + sizeof(suffix) > sizeof(clipped)) break;
+      std::memcpy(clipped + used, c + offset, count);
+      clipped[used + count] = 0;
+      if (d.textWidth(clipped) + suffixWidth > width) break;
+      used += count;
+      offset += count;
+    }
+    std::memcpy(clipped + used, suffix, sizeof(suffix));
+    const int advance = d.drawString(clipped, x, y);
+    d.setTextSize(1);
+    return advance;
+  }
+  static int drawClipped(const char* text, int x, int y, int width) {
+    return drawClipped(M5.Display, text, x, y, width);
+  }
   bool loadConfig() {
     const auto loaded = configStore_.load(config_);
     configured_ = loaded == ConfigStore::Load::Active || loaded == ConfigStore::Load::Fallback;
@@ -456,21 +499,27 @@ class App {
     d.fillRoundRect(24, 96, 704, 520, 20, panel);
     d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setTextColor(white, panel);
-    d.setFont(&fonts::lgfxJapanGothic_40);
     const auto symbol = selection_.current();
     const char* title = favoriteViewing_ ? favoriteName_ : displayName(symbol);
     const char* code = favoriteViewing_ ? favoriteTicker_ : ticker(symbol);
-    const int nameWidth = drawFitted(title, 52, 107, 355);
-    const int tickerX = std::max(240, 52 + nameWidth + 16);
-    d.setFont(&fonts::lgfxJapanGothic_20);
-    d.setTextColor(muted, panel);
-    drawFitted(code, tickerX, 124, 526 - tickerX);
+    if (favoriteViewing_) {
+      d.setFont(&fonts::lgfxJapanGothic_32);
+      drawClipped(title, 52, 103, 648);
+      d.setFont(&fonts::lgfxJapanGothic_20);
+      d.setTextColor(muted, panel);
+      d.drawString(code, 54, 143);
+    } else {
+      d.setFont(&fonts::lgfxJapanGothic_40);
+      const int nameWidth = drawFitted(title, 52, 107, 355);
+      const int tickerX = std::max(240, 52 + nameWidth + 16);
+      d.setFont(&fonts::lgfxJapanGothic_20);
+      d.setTextColor(muted, panel);
+      drawFitted(code, tickerX, 124, 526 - tickerX);
+    }
 
     const bool pinned = !favoriteViewing_ && selection_.mode() == tab5::Mode::Pin;
     const uint16_t pinColor = pinned ? amber : control;
-    if (favoriteViewing_)
-      M5.Display.fillRoundRect(tab5::pin.x, tab5::pin.y, tab5::pin.w, tab5::pin.h, 12, panel);
-    else
+    if (!favoriteViewing_)
       drawBoardButton(tab5::pin, pinned ? "固定解除" : "固定",
                       pinned ? BoardIcon::Unpin : BoardIcon::Pin, pinColor, pinned ? bg : white);
 
@@ -597,11 +646,14 @@ class App {
         d.setTextDatum(lgfx::textdatum_t::top_left);
         d.setTextColor(white, panel);
         d.setFont(&fonts::lgfxJapanGothic_24);
-        drawFitted(item.name, rect.x + 20, rect.y + 9, 218);
+        const bool quoteAvailable = std::strcmp(favoriteQuote_.ticker, item.ticker) == 0 &&
+                                    favoriteQuote_.hasPrice;
+        drawClipped(item.name, rect.x + 20, rect.y + 9,
+                    quoteAvailable ? 218 : rect.w - 40);
         d.setFont(&fonts::lgfxJapanGothic_16);
         d.setTextColor(muted, panel);
         drawFitted(item.ticker, rect.x + 20, rect.y + 52, 218);
-        if (std::strcmp(favoriteQuote_.ticker, item.ticker) == 0 && favoriteQuote_.hasPrice) {
+        if (quoteAvailable) {
           char value[40];
           priceText(favoriteQuote_.price, value, sizeof(value));
           d.setTextDatum(lgfx::textdatum_t::top_right);
@@ -615,11 +667,6 @@ class App {
             d.setTextColor(changeColor(&favoriteQuote_), panel);
             d.drawString(change, rect.x + rect.w - 20, rect.y + 55);
           }
-        } else {
-          d.setTextDatum(lgfx::textdatum_t::top_right);
-          d.setFont(&fonts::lgfxJapanGothic_20);
-          d.setTextColor(muted, panel);
-          d.drawString("詳細を見る", rect.x + rect.w - 20, rect.y + 34);
         }
         continue;
       }
@@ -716,7 +763,8 @@ class App {
           d.setFont(&fonts::lgfxJapanGothic_20);
           d.setTextColor(white, panel);
           drawFitted(data.items[i].ticker, 58, y + 8, 210);
-          drawFitted(data.items[i].name, 285, y + 8, 740);
+          d.setFont(&fonts::lgfxJapanGothic_24);
+          drawClipped(data.items[i].name, 285, y + 8, 740);
           if (favoritePage_ == FavoritePage::Results)
             drawBoardButton({1060,static_cast<int16_t>(y + 1),150,40}, "追加", BoardIcon::Star, control, white);
         }
