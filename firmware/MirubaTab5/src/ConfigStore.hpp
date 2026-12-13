@@ -80,6 +80,56 @@ public:
     return committed ? Save::OK : Save::Storage;
   }
 
+  Save save(const DeviceConfig& settings, DeviceConfig& output) {
+    const size_t originLength = strnlen(settings.origin, sizeof settings.origin);
+    const size_t tokenLength = strnlen(settings.token, sizeof settings.token);
+    if (originLength == sizeof settings.origin || !originValid(settings.origin) ||
+        tokenLength != 43 || !tokenValid(settings.token) || settings.brightness < 12 ||
+        settings.brightness > 220 || settings.rotation < -1 || settings.rotation > 3 ||
+        settings.wifiCount == 0 || settings.wifiCount > 3) return Save::Invalid;
+    for (uint8_t i = 0; i < settings.wifiCount; ++i) {
+      if (!validWifiCredential(settings.wifi[i])) return Save::Invalid;
+      for (uint8_t j = 0; j < i; ++j) {
+        if (std::strcmp(settings.wifi[i].ssid, settings.wifi[j].ssid) == 0) return Save::Invalid;
+      }
+    }
+
+    JsonDocument document;
+    document["v"] = 1;
+    document["url"] = settings.origin;
+    document["token"] = settings.token;
+    JsonArray networks = document["wifi"].to<JsonArray>();
+    for (uint8_t i = 0; i < settings.wifiCount; ++i) {
+      JsonObject network = networks.add<JsonObject>();
+      network["ssid"] = settings.wifi[i].ssid;
+      network["password"] = settings.wifi[i].password;
+    }
+    document["brightness"] = settings.brightness;
+    if (settings.rotation >= 0) document["rotation"] = static_cast<uint8_t>(settings.rotation);
+    document["night"] = settings.night;
+
+    uint8_t payload[PayloadLimit + 1]{};
+    const size_t length = serializeJson(document, payload, sizeof payload);
+    if (length == 0 || length > PayloadLimit) {
+      wipe(payload, sizeof payload);
+      return Save::Invalid;
+    }
+    const Save result = save(payload, length, output);
+    wipe(payload, sizeof payload);
+    return result;
+  }
+
+  static bool validWifiCredential(const WifiCredential& credential) {
+    const void* terminator = std::memchr(credential.ssid, '\0', sizeof credential.ssid);
+    if (!terminator || credential.ssid[0] == '\0' || !wifiNameValid(credential.ssid)) return false;
+    const size_t passwordLength = strnlen(credential.password, sizeof credential.password);
+    if (passwordLength < 8 || passwordLength == sizeof credential.password) return false;
+    for (size_t i = 0; i < passwordLength; ++i) {
+      if (credential.password[i] < ' ' || credential.password[i] > '~') return false;
+    }
+    return true;
+  }
+
   bool clear() {
     Preferences prefs;
     if (!prefs.begin("t5market", false)) return false;

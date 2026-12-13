@@ -71,6 +71,12 @@ python3 tools/provision.py --port "$PORT"
 
 Use the USB setup screen on first boot or open the USB provisioning window from device information. The tool prompts for the token and Wi-Fi passphrases without echoing them. Automation can pass `--file` with a local JSON file owned by the current user and saved with mode `0600`. Use [the example](../config/device.example.json) as a template and replace all sample credentials. Run provisioning over a trusted local USB connection.
 
+### Change Wi-Fi on the device
+
+After initial provisioning, open **Device info → Wi-Fi settings** on the Tab5. The screen lists visible Wi-Fi networks found by a scan. Choose a network, or select **Rescan** to refresh the list. Previously saved networks can reuse their stored passphrase. For a new network, enter its passphrase with the touchscreen keyboard. Characters are masked while typing.
+
+On-device setup supports visible personal WPA2 and WPA3 networks. The Tab5 verifies the Wi-Fi connection before saving the change. The selected network becomes the first of up to three saved profiles. Adding a fourth network replaces the last profile. If the connection or save fails, the previous saved profiles remain active. Open and enterprise networks cannot be selected. Use the USB provisioning method above to configure a hidden personal network or update profiles directly.
+
 To clear settings, open the USB provisioning window and run `python3 tools/provision.py --port "$PORT" --clear`. When prompted, hold the device's USB setup control for five seconds and release it. Revoke the old token on the server before handing the device to a new owner.
 
 For final validation on hardware, use the replay scenes to check manual selection, pinning, historical chart ranges, Wi-Fi recovery, TLS rejection, revoked credentials, and overnight brightness. Record results by hardware revision and repeat on the optional keyboard variant if used.

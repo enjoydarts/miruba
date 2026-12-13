@@ -16,6 +16,7 @@
 
 #include "BoardTransport.hpp"
 #include "ConfigStore.hpp"
+#include "WifiSettings.hpp"
 #include "generated/Board.hpp"
 #include "generated/Layout.hpp"
 #if MIRUBA_HAS_KEYBOARD
@@ -45,16 +46,26 @@ struct NetworkMessage {
 };
 
 class App {
+  enum class WifiWork { Idle, ScanRequested, ScanReady, ScanFailed, JoinRequested, Joined, JoinFailed, Restore };
+
   tab5::Selection selection_;
   tab5::Board board_;
   ConfigStore configStore_;
   DeviceConfig config_{};
   SemaphoreHandle_t configMutex_ = nullptr;
   uint32_t configGeneration_ = 1;
+  uint32_t endpointGeneration_ = 1;
   QueueHandle_t networkQueue_ = nullptr;
   TaskHandle_t networkTask_ = nullptr;
   bool configured_ = false;
   bool diagnostic_ = false;
+  WifiSettings wifiSettings_;
+  // The main loop and network task hand off these buffers through wifiWork_.
+  std::atomic<WifiWork> wifiWork_{WifiWork::Idle};
+  WifiAccessPoint scannedNetworks_[WifiSettings::MaxNetworks]{};
+  unsigned scannedCount_ = 0;
+  WifiCredential pendingNetwork_{};
+  WifiSettings::Page touchWifiPage_ = WifiSettings::Page::Closed;
   bool usbWindow_ = false;
   bool clearPending_ = false;
   bool clearHolding_ = false;
@@ -189,19 +200,23 @@ class App {
     }
     return configured_;
   }
-  void publishConfig(const DeviceConfig& next) {
+  void publishConfig(const DeviceConfig& next, bool wifiOnly = false) {
     if (configMutex_)
       xSemaphoreTake(configMutex_, portMAX_DELAY);
     config_ = next;
     ++configGeneration_;
+    if (!wifiOnly)
+      ++endpointGeneration_;
     if (configMutex_)
       xSemaphoreGive(configMutex_);
     configured_ = true;
     refreshRequested_ = true;
-    rateLimitUntil_ = 0;
-    board_ = tab5::Board{};
-    selection_.reset();
-    page_ = 0;
+    if (!wifiOnly) {
+      rateLimitUntil_ = 0;
+      board_ = tab5::Board{};
+      selection_.reset();
+      page_ = 0;
+    }
     brightness_ = config_.brightness;
     dim_ = config_.night;
   }
@@ -212,6 +227,7 @@ class App {
     for (size_t i = 0; i < sizeof(config_); ++i)
       bytes[i] = 0;
     ++configGeneration_;
+    ++endpointGeneration_;
     if (configMutex_)
       xSemaphoreGive(configMutex_);
     configured_ = false;
@@ -221,10 +237,11 @@ class App {
     selection_.reset();
     page_ = 0;
   }
-  uint32_t copyConfig(DeviceConfig& copy) {
+  uint32_t copyConfig(DeviceConfig& copy, uint32_t& endpointGeneration) {
     if (configMutex_)
       xSemaphoreTake(configMutex_, portMAX_DELAY);
     copy = config_;
+    endpointGeneration = endpointGeneration_;
     uint32_t generation = configGeneration_;
     if (configMutex_)
       xSemaphoreGive(configMutex_);
@@ -491,8 +508,17 @@ class App {
     d.drawString("戻る", 1080, 658);
     d.drawRoundRect(560, 640, 168, 64, 9, muted);
     d.drawString(clearPending_ ? "5秒長押しで消去" : "USB設定", 585, 658);
+    if (configured_ && networkTask_ && !clearPending_) {
+      const auto entry = WifiSettings::Entry;
+      d.drawRoundRect(entry.x, entry.y, entry.w, entry.h, 9, muted);
+      d.drawString("Wi-Fi設定", entry.x + 42, entry.y + 18);
+    }
   }
   void redraw() {
+    if (wifiSettings_.page != WifiSettings::Page::Closed) {
+      wifiSettings_.draw();
+      return;
+    }
     if (diagnostic_) {
       drawDiagnostic();
       return;
@@ -690,14 +716,83 @@ class App {
     refreshRequested_ = true;
   }
 
+  void scanWifi() {
+    scannedCount_ = 0;
+    if (WiFi.status() != WL_CONNECTED)
+      WiFi.disconnect(false, false);
+    const int16_t results = WiFi.scanNetworks(false, false, false, 160);
+    // Arduino WiFi addresses individual scan results with an 8-bit index.
+    for (int i = 0; i < results && i <= UINT8_MAX; ++i) {
+      const String name = WiFi.SSID(i);
+      if (!name.length() || name.length() > 32)
+        continue;
+      WifiAccessPoint found{};
+      strlcpy(found.ssid, name.c_str(), sizeof(found.ssid));
+      found.rssi = WiFi.RSSI(i);
+      const auto security = WiFi.encryptionType(i);
+      found.supported = security == WIFI_AUTH_WPA2_PSK || security == WIFI_AUTH_WPA_WPA2_PSK ||
+                        security == WIFI_AUTH_WPA3_PSK || security == WIFI_AUTH_WPA2_WPA3_PSK;
+      auto* end = scannedNetworks_ + scannedCount_;
+      auto* duplicate = std::find_if(scannedNetworks_, end, [&](const WifiAccessPoint& entry) {
+        return strcmp(entry.ssid, found.ssid) == 0;
+      });
+      const auto better = [](const WifiAccessPoint& left, const WifiAccessPoint& right) {
+        return left.supported != right.supported ? left.supported : left.rssi > right.rssi;
+      };
+      if (duplicate != end) {
+        if (better(found, *duplicate))
+          *duplicate = found;
+      } else if (scannedCount_ < WifiSettings::MaxNetworks) {
+        *end = found;
+        ++scannedCount_;
+      } else {
+        auto* weakest = std::max_element(scannedNetworks_, end, better);
+        if (better(found, *weakest))
+          *weakest = found;
+      }
+    }
+    WiFi.scanDelete();
+    std::sort(scannedNetworks_, scannedNetworks_ + scannedCount_, [](const WifiAccessPoint& a, const WifiAccessPoint& b) {
+      return a.rssi == b.rssi ? strcmp(a.ssid, b.ssid) < 0 : a.rssi > b.rssi;
+    });
+    wifiWork_ = results >= 0 ? WifiWork::ScanReady : WifiWork::ScanFailed;
+  }
+
+  void joinWifi() {
+    WiFi.disconnect(false, false, 1000);
+    if (WiFi.status() == WL_CONNECTED) {
+      wifiWork_ = WifiWork::JoinFailed;
+      return;
+    }
+    WiFi.begin(pendingNetwork_.ssid, pendingNetwork_.password);
+    const uint32_t started = millis();
+    while (millis() - started < 15000) {
+      if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == pendingNetwork_.ssid) {
+        wifiWork_ = WifiWork::Joined;
+        return;
+      }
+      vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    WiFi.disconnect(false, false);
+    wifiWork_ = WifiWork::JoinFailed;
+  }
+
+  void waitForWifiWork(uint32_t ms) {
+    const uint32_t started = millis();
+    while (wifiWork_ == WifiWork::Idle && millis() - started < ms)
+      vTaskDelay(pdMS_TO_TICKS(100));
+  }
+
   void networkLoop() {
     while (!configured_)
       vTaskDelay(pdMS_TO_TICKS(1000));
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
+    WiFi.setScanTimeout(12000);
     unsigned wifiIndex = 0;
     uint32_t delaySeconds = 5;
     uint32_t observedGeneration = 0;
+    uint32_t observedEndpointGeneration = 0;
     bool authPaused = false;
     uint32_t doNotSendBefore = 0;
     uint32_t lastRequestStarted = 0;
@@ -711,16 +806,36 @@ class App {
       return;
     }
     for (;;) {
-      const uint32_t generation = copyConfig(deviceConfig);
+      const auto work = wifiWork_.load();
+      if (work != WifiWork::Idle) {
+        if (work == WifiWork::ScanRequested)
+          scanWifi();
+        else if (work == WifiWork::JoinRequested) {
+          wifiIndex = 0;
+          joinWifi();
+        } else if (work == WifiWork::Restore) {
+          WiFi.disconnect(false, false);
+          wifiIndex = 0;
+          wifiWork_ = WifiWork::Idle;
+        } else {
+          vTaskDelay(pdMS_TO_TICKS(100));
+        }
+        continue;
+      }
+      uint32_t endpointGeneration;
+      const uint32_t generation = copyConfig(deviceConfig, endpointGeneration);
       message.configGeneration = generation;
       message.retryAfter = 0;
       if (generation != observedGeneration) {
         observedGeneration = generation;
         wifiIndex = 0;
         delaySeconds = 5;
+        WiFi.disconnect(false, false);
+      }
+      if (endpointGeneration != observedEndpointGeneration) {
+        observedEndpointGeneration = endpointGeneration;
         authPaused = false;
         doNotSendBefore = 0;
-        WiFi.disconnect(false, false);
       }
       if (authPaused || deviceConfig.wifiCount == 0 ||
           (doNotSendBefore != 0 && static_cast<int32_t>(millis() - doNotSendBefore) < 0)) {
@@ -737,12 +852,14 @@ class App {
         }
         report(message, "JOINING", networkQueue_);
         uint32_t started = millis();
-        while (WiFi.status() != WL_CONNECTED && millis() - started < 15000) {
+        while (WiFi.status() != WL_CONNECTED && millis() - started < 15000 && wifiWork_ == WifiWork::Idle) {
           vTaskDelay(pdMS_TO_TICKS(100));
         }
+        if (wifiWork_ != WifiWork::Idle)
+          continue;
         if (WiFi.status() != WL_CONNECTED) {
           report(message, "WIFI OFFLINE", networkQueue_);
-          vTaskDelay(pdMS_TO_TICKS(delaySeconds * 1000));
+          waitForWifiWork(delaySeconds * 1000);
           delaySeconds = std::min<uint32_t>(delaySeconds * 2, 300);
           continue;
         }
@@ -752,9 +869,11 @@ class App {
       if (time(nullptr) < 1700000000) {
         const uint32_t started = millis();
         while (time(nullptr) < 1700000000 && WiFi.status() == WL_CONNECTED &&
-               millis() - started < 15000) {
+               millis() - started < 15000 && wifiWork_ == WifiWork::Idle) {
           vTaskDelay(pdMS_TO_TICKS(100));
         }
+        if (wifiWork_ != WifiWork::Idle)
+          continue;
         if (time(nullptr) < 1700000000) {
           report(message, "TIME NOT SYNCED", networkQueue_);
           doNotSendBefore = millis() + 60000;
@@ -811,7 +930,8 @@ class App {
       }
       const uint32_t seconds = fetchOkay ? nextPollSeconds(message.board, time(nullptr)) : waitSeconds;
       for (uint32_t passed = 0;
-           passed < seconds * 10 && WiFi.status() == WL_CONNECTED && !refreshRequested_.load();
+           passed < seconds * 10 && WiFi.status() == WL_CONNECTED && !refreshRequested_.load() &&
+           wifiWork_ == WifiWork::Idle;
            ++passed) {
         vTaskDelay(pdMS_TO_TICKS(100));
       }
@@ -819,7 +939,136 @@ class App {
     }
     heap_caps_free(response);
   }
+
+  const WifiCredential* savedWifi(const char* ssid) const {
+    for (uint8_t i = 0; i < config_.wifiCount; ++i) {
+      if (strcmp(config_.wifi[i].ssid, ssid) == 0)
+        return &config_.wifi[i];
+    }
+    return nullptr;
+  }
+
+  void requestWifiScan() {
+    const auto work = wifiWork_.load();
+    if (work != WifiWork::Idle) {
+      wifiSettings_.scanning = work == WifiWork::ScanRequested || work == WifiWork::ScanReady ||
+                               work == WifiWork::ScanFailed;
+      return;
+    }
+    wifiSettings_.count = 0;
+    wifiSettings_.scanning = true;
+    wifiSettings_.notice = nullptr;
+    wifiWork_ = WifiWork::ScanRequested;
+  }
+
+  void submitWifi(bool useSaved) {
+    if (wifiWork_ != WifiWork::Idle || wifiSettings_.selected >= wifiSettings_.count)
+      return;
+    const auto& accessPoint = wifiSettings_.networks[wifiSettings_.selected];
+    if (!accessPoint.supported)
+      return;
+    strlcpy(pendingNetwork_.ssid, accessPoint.ssid, sizeof(pendingNetwork_.ssid));
+    const auto* saved = useSaved ? savedWifi(accessPoint.ssid) : nullptr;
+    strlcpy(pendingNetwork_.password, saved ? saved->password : wifiSettings_.password,
+            sizeof(pendingNetwork_.password));
+    if ((useSaved && !saved) || !ConfigStore::validWifiCredential(pendingNetwork_)) {
+      wipeWifiCandidate();
+      wifiSettings_.notice = "SSIDまたはパスワードが無効です（8〜63文字）";
+      return;
+    }
+    wifiSettings_.clearPassword();
+    wifiSettings_.notice = nullptr;
+    wifiSettings_.page = WifiSettings::Page::Connecting;
+    wifiWork_ = WifiWork::JoinRequested;
+  }
+
+  void wipeWifiCandidate() {
+    volatile auto* bytes = reinterpret_cast<volatile uint8_t*>(&pendingNetwork_);
+    for (size_t i = 0; i < sizeof(pendingNetwork_); ++i)
+      bytes[i] = 0;
+  }
+
+  void serviceWifiSettings() {
+    if (touchWasDown_)
+      return;
+    const auto work = wifiWork_.load();
+    if (work == WifiWork::ScanReady || work == WifiWork::ScanFailed) {
+      wifiSettings_.scanning = false;
+      wifiSettings_.count = work == WifiWork::ScanReady ? scannedCount_ : 0;
+      for (unsigned i = 0; i < wifiSettings_.count; ++i) {
+        wifiSettings_.networks[i] = scannedNetworks_[i];
+        wifiSettings_.networks[i].saved = savedWifi(scannedNetworks_[i].ssid) != nullptr;
+      }
+      wifiSettings_.notice = work == WifiWork::ScanFailed ? "スキャンに失敗しました" : nullptr;
+      wifiWork_ = WifiWork::Idle;
+    } else if (work == WifiWork::Joined || work == WifiWork::JoinFailed) {
+      if (work == WifiWork::Joined) {
+        DeviceConfig next = config_;
+        next.wifi[0] = pendingNetwork_;
+        next.wifiCount = 1;
+        for (uint8_t i = 0; i < config_.wifiCount && next.wifiCount < 3; ++i) {
+          if (strcmp(config_.wifi[i].ssid, pendingNetwork_.ssid) != 0)
+            next.wifi[next.wifiCount++] = config_.wifi[i];
+        }
+        const auto result = configStore_.save(next, next);
+        if (result == ConfigStore::Save::OK) {
+          publishConfig(next, true);
+          wifiSettings_.showList();
+          for (unsigned i = 0; i < wifiSettings_.count; ++i)
+            wifiSettings_.networks[i].saved = savedWifi(wifiSettings_.networks[i].ssid) != nullptr;
+          wifiSettings_.notice = "Wi-Fiを変更しました";
+          wifiWork_ = WifiWork::Idle;
+        } else {
+          wifiSettings_.page = WifiSettings::Page::Password;
+          wifiSettings_.notice = "保存できませんでした。以前の設定に戻します。";
+          wifiWork_ = WifiWork::Restore;
+        }
+        volatile auto* bytes = reinterpret_cast<volatile uint8_t*>(&next);
+        for (size_t i = 0; i < sizeof(next); ++i)
+          bytes[i] = 0;
+      } else {
+        wifiSettings_.page = WifiSettings::Page::Password;
+        wifiSettings_.notice = "接続できませんでした。パスワードを確認してください。";
+        wifiWork_ = WifiWork::Idle;
+      }
+      wipeWifiCandidate();
+    } else {
+      return;
+    }
+    redraw();
+  }
+
   void handleTap(int x, int y, uint32_t now) {
+    if (wifiSettings_.page != WifiSettings::Page::Closed) {
+      const auto input = wifiSettings_.tap(x, y);
+      switch (input.action) {
+        case WifiSettings::Action::Back:
+          if (wifiSettings_.page == WifiSettings::Page::Password)
+            wifiSettings_.showList();
+          else if (wifiSettings_.page == WifiSettings::Page::List)
+            wifiSettings_.page = WifiSettings::Page::Closed;
+          break;
+        case WifiSettings::Action::Scan:
+          wifiSettings_.showList();
+          requestWifiScan();
+          break;
+        case WifiSettings::Action::Select:
+          wifiSettings_.choose(input.index);
+          if (config_.wifiCount == 3 && !wifiSettings_.networks[input.index].saved)
+            wifiSettings_.notice = "新しいWi-Fiを保存すると、最優先度が低い1件を置き換えます。";
+          break;
+        case WifiSettings::Action::Submit:
+          submitWifi(false);
+          break;
+        case WifiSettings::Action::UseSaved:
+          submitWifi(true);
+          break;
+        default:
+          break;
+      }
+      redraw();
+      return;
+    }
     if (diagnostic_) {
       if (tab5::Rect{1000, 640, 256, 64}.has(x, y)) {
         diagnostic_ = false;
@@ -833,6 +1082,14 @@ class App {
         lastReady_ = 0;
         drawDiagnostic();
         return;
+      }
+      if (configured_ && networkTask_ && !clearPending_ && WifiSettings::Entry.has(x, y)) {
+        usbWindow_ = false;
+        nonce_[0] = 0;
+        clearInput();
+        wifiSettings_.open();
+        requestWifiScan();
+        redraw();
       }
       return;
     }
@@ -1001,6 +1258,7 @@ class App {
       rateLimitUntil_ = 0;
     M5.update();
     updateBrightness(now);
+    serviceWifiSettings();
     auto detail = M5.Touch.getDetail();
     serviceUSB(now);
     if (usbWindow_ && static_cast<int32_t>(now - usbUntil_) >= 0) {
@@ -1015,7 +1273,8 @@ class App {
       for (int i = 0; i < 16 && !keyboard_.empty(); ++i) {
         const auto event = keyboard_.oldest();
         keyboard_.discard();
-        if (event.type == m5::unit::tab5_keyboard::EventType::Hid && event.hid.keycode)
+        if (wifiSettings_.page == WifiSettings::Page::Closed &&
+            event.type == m5::unit::tab5_keyboard::EventType::Hid && event.hid.keycode)
           keyboardAction(event.hid.keycode, now);
       }
     }
@@ -1034,6 +1293,7 @@ class App {
         touchY_ = detail.y;
         lastTouch_ = now;
         touchTarget_ = tab5::hit(touchX_, touchY_);
+        touchWifiPage_ = wifiSettings_.page;
         touchMain_ = selection_.current();
         touchPage_ = page_;
         touchExtra_ = board_.extraUS;
@@ -1048,18 +1308,23 @@ class App {
     } else if (touchWasDown_) {
       touchWasDown_ = false;
       const auto endTarget = tab5::hit(detail.x, detail.y);
+      const bool samePosition = std::abs(detail.x - touchX_) <= 18 && std::abs(detail.y - touchY_) <= 18;
       const bool sameTarget = endTarget.hit == touchTarget_.hit &&
-                              endTarget.index == touchTarget_.index &&
-                              std::abs(detail.x - touchX_) <= 18 && std::abs(detail.y - touchY_) <= 18;
+                              endTarget.index == touchTarget_.index && samePosition;
       if (clearHolding_) {
         if (clearPending_ && diagnostic_ && sameTarget &&
             tab5::Rect{560, 640, 168, 64}.has(detail.x, detail.y) && now - clearHoldStarted_ >= 5000)
           finishClear();
         clearHolding_ = false;
-      } else if (now - lastTouch_ >= 30 && now - lastTouch_ <= 700 && sameTarget &&
-                 touchMain_ == selection_.current() && touchPage_ == page_ &&
-                 touchExtra_ == board_.extraUS)
-        handleTap(detail.x, detail.y, now);
+      } else if (now - lastTouch_ >= 30 && now - lastTouch_ <= 700 && touchWifiPage_ == wifiSettings_.page) {
+        if (touchWifiPage_ != WifiSettings::Page::Closed) {
+          if (samePosition)
+            handleTap(touchX_, touchY_, now);
+        } else if (sameTarget && touchMain_ == selection_.current() && touchPage_ == page_ &&
+                   touchExtra_ == board_.extraUS) {
+          handleTap(detail.x, detail.y, now);
+        }
+      }
       touchTarget_ = {tab5::Hit::None, -1};
     }
     if (configured_ && !networkTask_ && networkQueue_ && configMutex_)
@@ -1092,12 +1357,15 @@ class App {
           }
         }
         delete message;
-        redraw();
+        if (wifiSettings_.page == WifiSettings::Page::Closed)
+          redraw();
       }
     }
     selection_.tick(now);
     if (now - lastClock_ >= 1000) {
       lastClock_ = now;
+      if (wifiSettings_.page != WifiSettings::Page::Closed)
+        return;
       if (diagnostic_)
         drawDiagnostic();
       else
