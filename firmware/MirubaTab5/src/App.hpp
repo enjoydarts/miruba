@@ -2872,6 +2872,19 @@ class App {
       redraw();
       return;
     }
+    if (weatherMode_ && tab5::automatic.has(x, y)) {
+      weatherMode_ = false;
+      weatherVisibleRequested_ = false;
+      refreshRequested_ = true;
+      redraw();
+      return;
+    }
+    if (weatherMode_ && tab5::refresh.has(x, y)) {
+      weatherFailed_ = false;
+      requestWeatherWork();
+      redraw();
+      return;
+    }
     if (weatherMode_ && weatherPage_ == WeatherPage::JmaOverview) {
       if (tab5::Rect{1016, 204, 190, 46}.has(x, y)) {
         jmaOverviewLoaded_ = false;
@@ -2917,14 +2930,7 @@ class App {
     if (target.hit == tab5::Hit::None)
       return;
     if (weatherMode_) {
-      if (target.hit == tab5::Hit::Auto) {
-        weatherMode_ = false;
-        weatherVisibleRequested_ = false;
-        refreshRequested_ = true;
-      } else if (target.hit == tab5::Hit::Refresh) {
-        weatherFailed_ = false;
-        requestWeatherWork();
-      } else if (target.hit == tab5::Hit::Diagnostic) {
+      if (target.hit == tab5::Hit::Diagnostic) {
         diagnostic_ = true;
       }
       redraw();
