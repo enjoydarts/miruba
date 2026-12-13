@@ -1212,10 +1212,35 @@ class App {
         d.setTextDatum(lgfx::textdatum_t::top_right); drawFitted(issued, 1208, 258, 280);
         d.setTextDatum(lgfx::textdatum_t::top_left);
         d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(white, panel);
-        drawWeatherWrapped(weather_.jma.forecast, 522, 306, 680, 42, 6);
+        drawWeatherWrapped(weather_.jma.forecast, 522, 300, 680, 30, 3);
       } else {
         d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(muted, panel);
-        d.drawString("地域予報を取得できません", 522, 322);
+        d.drawString("地域予報を取得できません", 522, 300);
+      }
+      d.drawFastHLine(522, 414, 686, muted);
+      d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(blue, panel);
+      d.drawString("直近の時間別予報", 522, 424);
+      if (weather_.hourlyCount) {
+        const uint8_t count = std::min<uint8_t>(3, weather_.hourlyCount);
+        for (uint8_t i = 0; i < count; ++i) {
+          const auto& hour = weather_.hourly[i];
+          const int x = 522 + int(i) * 226;
+          d.fillRoundRect(x, 452, 212, 108, 10, control);
+          char timeLabel[8], temperature[16], rain[20];
+          snprintf(timeLabel, sizeof(timeLabel), "%.*s", 5, hour.time + 11);
+          snprintf(temperature, sizeof(temperature), "%d°", hour.temperatureC);
+          snprintf(rain, sizeof(rain), "降水 %u%%", unsigned(hour.precipitationPct));
+          d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(muted, control);
+          d.drawString(timeLabel, x + 12, 462);
+          drawWeatherIcon(d, x + 42, 524, 50, hour.weatherCode);
+          d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(white, control);
+          drawFitted(temperature, x + 78, 480, 122);
+          d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(blue, control);
+          drawFitted(rain, x + 78, 516, 122);
+        }
+      } else {
+        d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(muted, panel);
+        d.drawString("時間別予報を取得できません", 522, 468);
       }
     } else if (weatherPage_ == WeatherPage::Hourly) {
       d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(white, bg);
