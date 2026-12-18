@@ -57,6 +57,20 @@ constexpr uint16_t selectedControl = 0xBEFE; // #B9DCF7
 constexpr tab5::Rect marketNav{248, 10, 104, 46};
 constexpr tab5::Rect weatherNav{360, 10, 104, 46};
 constexpr tab5::Rect trafficNav{472, 10, 104, 46};
+constexpr tab5::Rect trafficRefresh{1020, 104, 220, 54};
+constexpr tab5::Rect trafficRoadsButton{60, 424, 548, 92};
+constexpr tab5::Rect trafficAllButton{632, 424, 548, 92};
+constexpr tab5::Rect trafficBack{40, 640, 216, 64};
+constexpr tab5::Rect trafficPrevious{488, 640, 176, 64};
+constexpr tab5::Rect trafficNext{848, 640, 176, 64};
+constexpr int trafficRoadPageSize = 4;
+constexpr int trafficIncidentPageSize = 3;
+constexpr tab5::Rect trafficTile(int index) {
+  return {static_cast<int16_t>(60 + index * 386), 210, 366, 154};
+}
+constexpr tab5::Rect trafficRoadRow(int index) {
+  return {60, static_cast<int16_t>(188 + index * 94), 1158, 84};
+}
 
 struct NetworkMessage {
   bool hasBoard = false;
@@ -126,7 +140,8 @@ class App {
   bool favoriteQuoteFailed_ = false;
   bool weatherMode_ = false;
   bool trafficMode_ = false;
-  bool trafficIncidentsPage_ = false;
+  enum class TrafficPage : uint8_t { Overview, Roads, Incidents };
+  TrafficPage trafficPage_ = TrafficPage::Overview;
   int8_t trafficCategoryFilter_ = -1;
   int16_t trafficRoadIndex_ = -1;
   char trafficRoadNumber_[17]{};
@@ -552,13 +567,13 @@ class App {
     trafficVisibleRequested_ = false;
     trafficGeneration_ = favoriteRequestGeneration_.fetch_add(1) + 1;
     trafficIncidents_.reset();
+    trafficPage_ = TrafficPage::Overview;
     trafficIncidentExpiresAt_ = trafficIncidentNextFetchAt_ = 0;
     trafficIncidentExpired_ = trafficIncidentWaiting_ = false;
     trafficRoadIndex_ = -1;
     trafficRoadNumber_[0] = 0;
     trafficListPage_ = 0;
     trafficCategoryFilter_ = -1;
-    trafficIncidentsPage_ = false;
     auto pending=favoriteWorkRequested_.load();
     if(pending==FavoriteWork::TrafficIncidents)
       favoriteWorkRequested_.compare_exchange_strong(pending,FavoriteWork::None);
@@ -569,6 +584,8 @@ class App {
   }
   void expireTrafficIncidents(bool expired) {
     trafficIncidents_.reset();
+    if (trafficPage_ == TrafficPage::Incidents && trafficRoadIndex_ >= 0)
+      showTrafficPage(TrafficPage::Roads);
     trafficRoadIndex_ = -1;
     trafficRoadNumber_[0] = 0;
     trafficIncidentExpired_ = expired;
@@ -1128,181 +1145,245 @@ class App {
     }
   }
 
+  bool trafficDataReady() const {
+    const auto& data = trafficData();
+    return data.common.valid && data.hasCounts &&
+        (data.common.status == tab5::TrafficStatus::Ok || data.common.status == tab5::TrafficStatus::Partial);
+  }
+
+  bool trafficMatches(const tab5::TrafficFullIncident& item) const {
+    using Category = tab5::TrafficIncidentCategory;
+    if (trafficRoadIndex_ >= 0) return item.includesRoad(static_cast<uint16_t>(trafficRoadIndex_));
+    if (trafficCategoryFilter_ == 1) return item.category == Category::Congestion;
+    if (trafficCategoryFilter_ == 2) return item.category == Category::Accident;
+    if (trafficCategoryFilter_ == 3)
+      return item.category == Category::Roadworks || item.category == Category::LaneClosed || item.category == Category::RoadClosed;
+    return true;
+  }
+
+  uint16_t visibleTrafficIncidentCount() const {
+    uint16_t count = 0;
+    for (const auto& item : trafficData().items)
+      if (trafficMatches(item)) ++count;
+    return count;
+  }
+
+  int trafficPageCount() const {
+    const int count = trafficPage_ == TrafficPage::Roads ? trafficData().roadCount : visibleTrafficIncidentCount();
+    const int pageSize = trafficPage_ == TrafficPage::Roads ? trafficRoadPageSize : trafficIncidentPageSize;
+    return std::max(1, (count + pageSize - 1) / pageSize);
+  }
+
+  void showTrafficPage(TrafficPage page, uint16_t listPage = 0) {
+    trafficPage_ = page;
+    trafficListPage_ = listPage;
+    trafficCategoryFilter_ = -1;
+    trafficRoadIndex_ = -1;
+    trafficRoadNumber_[0] = 0;
+  }
+
+  void drawTrafficOverview() {
+    auto& d = M5.Display;
+    const struct { const char* label; BoardIcon icon; uint32_t count; uint16_t color; } tiles[] = {
+      {"渋滞", BoardIcon::Jam, trafficData().congestion, amber},
+      {"事故", BoardIcon::Accident, trafficData().accident, red},
+      {"規制", BoardIcon::Restriction, trafficData().restrictionCount, blue},
+    };
+    for (int i = 0; i < 3; ++i) {
+      const auto rect = trafficTile(i);
+      const auto& tile = tiles[i];
+      d.fillRoundRect(rect.x, rect.y, rect.w, rect.h, 16, control);
+      drawBoardIcon(d, tile.icon, rect.x + 26, rect.y + 28, tile.color);
+      d.setTextDatum(lgfx::textdatum_t::top_left);
+      d.setFont(&fonts::lgfxJapanGothic_32);
+      d.setTextColor(white, control);
+      d.drawString(tile.label, rect.x + 68, rect.y + 20);
+      char value[20];
+      snprintf(value, sizeof(value), "%lu件", static_cast<unsigned long>(tile.count));
+      d.setFont(&fonts::lgfxJapanGothic_40);
+      d.setTextColor(tile.color, control);
+      drawFitted(value, rect.x + 30, rect.y + 75, rect.w - 60, 1.5f);
+    }
+    drawBoardButton(trafficRoadsButton, "周辺高速", BoardIcon::Traffic, control, white);
+    drawBoardButton(trafficAllButton, "事故・規制", BoardIcon::Alert, control, white);
+  }
+
+  void drawTrafficRoads() {
+    auto& d = M5.Display;
+    const int start = trafficListPage_ * trafficRoadPageSize;
+    const int end = std::min<int>(trafficData().roadCount, start + trafficRoadPageSize);
+    for (int i = start; i < end; ++i) {
+      const auto& road = trafficData().roads[i];
+      const auto rect = trafficRoadRow(i - start);
+      const int x = rect.x, y = rect.y;
+      const uint16_t state = road.roadClosed || road.accident ? red : road.congestion ? amber : road.restrictions ? blue : muted;
+      d.fillRoundRect(x, y, rect.w, rect.h, 12, control);
+      d.fillRoundRect(x + 14, y + 16, 138, 52, 8, state);
+      d.setTextDatum(lgfx::textdatum_t::middle_center);
+      d.setFont(&fonts::lgfxJapanGothic_28);
+      d.setTextColor(bg, state);
+      drawFitted(road.roadNumber, x + 83, y + 42, 126);
+      d.setTextDatum(lgfx::textdatum_t::top_left);
+      d.setFont(&fonts::lgfxJapanGothic_32);
+      d.setTextColor(white, control);
+      drawClipped(d, road.name[0] ? road.name : "高速道路", x + 170, y + 5, 950);
+      d.setFont(&fonts::lgfxJapanGothic_24);
+      const struct { const char* label; uint32_t count; uint16_t color; } chips[] = {
+        {"渋滞", road.congestion, amber}, {"事故", road.accident, red}, {"規制", road.restrictions, blue},
+      };
+      for (int chip = 0; chip < 3; ++chip) {
+        char label[24];
+        snprintf(label, sizeof(label), "%s %lu", chips[chip].label, static_cast<unsigned long>(chips[chip].count));
+        d.setTextColor(chips[chip].count ? chips[chip].color : muted, control);
+        drawFitted(label, x + 170 + chip * 137, y + 47, 132);
+      }
+      if (road.hasMaxDelay || road.hasMaxAffected) {
+        char impact[80] = "";
+        if (road.hasMaxDelay) snprintf(impact, sizeof(impact), "最大遅延 %ld分", static_cast<long>((road.maxDelayS + 30ll) / 60));
+        if (road.hasMaxAffected) {
+          const size_t used = strlen(impact);
+          snprintf(impact + used, sizeof(impact) - used, "%s最大影響 %.1fkm", used ? "  " : "", road.maxAffectedM / 1000.0);
+        }
+        d.setTextColor(state, control);
+        drawFitted(impact, x + 596, y + 47, 548);
+      }
+    }
+    if (!trafficData().roadCount) {
+      d.setFont(&fonts::lgfxJapanGothic_32);
+      d.setTextColor(muted, panel);
+      d.drawString("周辺高速に報告なし", 62, 322);
+    }
+  }
+
+  void drawTrafficIncidents() {
+    auto& d = M5.Display;
+    const char* title = trafficRoadNumber_[0] ? trafficRoadNumber_ :
+        trafficCategoryFilter_ == 1 ? "渋滞" : trafficCategoryFilter_ == 2 ? "事故" :
+        trafficCategoryFilter_ == 3 ? "規制" : "すべての報告";
+    const uint16_t count = visibleTrafficIncidentCount();
+    d.setTextDatum(lgfx::textdatum_t::top_left);
+    d.setFont(&fonts::lgfxJapanGothic_28);
+    d.setTextColor(white, panel);
+    drawClipped(d, title, 62, 184, 780);
+    char total[24];
+    snprintf(total, sizeof(total), "%u件", static_cast<unsigned>(count));
+    d.setTextDatum(lgfx::textdatum_t::top_right);
+    d.drawString(total, 1210, 184);
+    const int start = trafficListPage_ * trafficIncidentPageSize;
+    const int end = std::min<int>(count, start + trafficIncidentPageSize);
+    int visible = 0;
+    for (const auto& item : trafficData().items) {
+      if (!trafficMatches(item)) continue;
+      const int index = visible++;
+      if (index < start) continue;
+      if (index >= end) break;
+      const int y = 220 + (index - start) * 116;
+      const char* category = "その他";
+      uint16_t color = muted;
+      switch (item.category) {
+        case tab5::TrafficIncidentCategory::Accident: category = "事故"; color = red; break;
+        case tab5::TrafficIncidentCategory::Congestion: category = "渋滞"; color = amber; break;
+        case tab5::TrafficIncidentCategory::RoadClosed: category = "通行止"; color = red; break;
+        case tab5::TrafficIncidentCategory::Roadworks: category = "工事"; color = blue; break;
+        case tab5::TrafficIncidentCategory::LaneClosed: category = "車線規制"; color = blue; break;
+        case tab5::TrafficIncidentCategory::Other: break;
+        case tab5::TrafficIncidentCategory::Unknown: category = "不明"; break;
+      }
+      d.fillRoundRect(60, y, 1158, 106, 12, control);
+      d.fillRoundRect(72, y + 18, 160, 68, 10, color);
+      d.setTextDatum(lgfx::textdatum_t::middle_center);
+      d.setFont(&fonts::lgfxJapanGothic_28);
+      d.setTextColor(bg, color);
+      drawFitted(category, 152, y + 52, 148);
+      d.setTextDatum(lgfx::textdatum_t::top_left);
+      d.setFont(&fonts::lgfxJapanGothic_28);
+      d.setTextColor(white, control);
+      char heading[64];
+      snprintf(heading, sizeof(heading), "%s%s%s", item.roadNumber[0] ? item.roadNumber : "場所不明",
+               item.direction[0] ? "・" : "", item.direction);
+      drawClipped(d, heading, 250, y + 5, 418);
+      char impact[96] = "";
+      if (item.hasLength) snprintf(impact, sizeof(impact), "影響 %.1fkm", item.lengthM / 1000.0);
+      if (item.hasDelay) {
+        const size_t used = strlen(impact);
+        snprintf(impact + used, sizeof(impact) - used, "%s遅延 %ld分", used ? "  " : "",
+                 static_cast<long>((item.delayS + 30ll) / 60));
+      }
+      d.setTextDatum(lgfx::textdatum_t::top_right);
+      d.setFont(&fonts::lgfxJapanGothic_24);
+      d.setTextColor(color, control);
+      drawFitted(impact, 1200, y + 7, 520);
+      d.setTextDatum(lgfx::textdatum_t::top_left);
+      d.setFont(&fonts::lgfxJapanGothic_28);
+      d.setTextColor(white, control);
+      if (item.from[0]) drawClipped(d, item.from, 250, y + 37, 954);
+      if (item.to[0]) {
+        char destination[104];
+        snprintf(destination, sizeof(destination), "→ %s", item.to);
+        drawClipped(d, destination, 250, item.from[0] ? y + 69 : y + 37, 954);
+      }
+    }
+    if (!count) {
+      d.setFont(&fonts::lgfxJapanGothic_32);
+      d.setTextDatum(lgfx::textdatum_t::top_left);
+      d.setTextColor(muted, panel);
+      d.drawString("該当する報告はありません", 62, 322);
+    }
+  }
+
   void drawTraffic() {
     auto& d = M5.Display;
     d.fillRect(0, 80, d.width(), 90, bg);
-    drawBoardButton({40, 104, 270, 54}, "周辺高速", BoardIcon::Traffic,
-                    trafficIncidentsPage_ ? panel : selectedControl, trafficIncidentsPage_ ? white : bg);
-    drawBoardButton({324, 104, 270, 54}, "事故・規制", BoardIcon::Alert,
-                    trafficIncidentsPage_ ? selectedControl : panel, trafficIncidentsPage_ ? bg : white);
-    drawBoardButton({1020, 104, 220, 54}, "更新", BoardIcon::Refresh, control, white);
+    const char* pageLabel = trafficPage_ == TrafficPage::Overview ? "交通の概要" :
+        trafficPage_ == TrafficPage::Roads ? "周辺高速" : trafficRoadNumber_[0] ? "道路の詳細" : "事故・規制";
+    d.setTextDatum(lgfx::textdatum_t::middle_left);
+    d.setFont(&fonts::lgfxJapanGothic_32);
+    d.setTextColor(white, bg);
+    d.drawString(pageLabel, 56, 132);
+    drawBoardButton(trafficRefresh, "更新", BoardIcon::Refresh, control, white);
     const auto& common = trafficData().common;
     const uint32_t deadline = trafficIncidentNextFetchAt_;
     const bool waiting = trafficIncidentWaiting_ && deadline && static_cast<int32_t>(deadline - millis()) > 0;
     d.fillRoundRect(40, 174, 1198, 432, 16, panel);
     d.setTextDatum(lgfx::textdatum_t::top_left);
-    if (!common.valid || common.status == tab5::TrafficStatus::Disabled ||
-        (common.status == tab5::TrafficStatus::Unavailable && !trafficData().count && !trafficData().roadCount)) {
-      d.setFont(&fonts::lgfxJapanGothic_28);
+    if (!trafficDataReady()) {
+      d.setFont(&fonts::lgfxJapanGothic_32);
       d.setTextColor(white, panel);
       const bool loading = loadingMarker() != LoadingMarker::None;
       const char* title = common.status == tab5::TrafficStatus::Disabled ? "交通データは未設定です" :
           loading ? "周辺の交通情報を取得中" : waiting ? "次回の取得を待っています" : "交通データを取得できません";
       d.drawString(title, 76, 224);
-      d.setFont(&fonts::lgfxJapanGothic_20);
+      d.setFont(&fonts::lgfxJapanGothic_28);
       d.setTextColor(muted, panel);
       if (waiting) {
         char next[24], label[64];
         epochDateTimeText(time(nullptr) + (deadline - millis()) / 1000u, next, sizeof(next));
         snprintf(label, sizeof(label), "次回取得 %s JST", next);
-        d.drawString(label, 78, 278);
+        d.drawString(label, 78, 282);
       } else if (!loading && common.status != tab5::TrafficStatus::Disabled) {
-        d.drawString("位置情報とネットワークを確認してください", 78, 278);
+        d.drawString("位置情報とネットワークを確認してください", 78, 282);
       }
+    } else if (trafficPage_ == TrafficPage::Overview) {
+      drawTrafficOverview();
     } else {
-      // Compact number tiles keep the current conditions readable at a glance.
-      const struct { const char* label; BoardIcon icon; uint32_t count; uint16_t color; } tiles[] = {
-        {"渋滞", BoardIcon::Jam, trafficData().congestion, amber},
-        {"事故", BoardIcon::Accident, trafficData().accident, red},
-        {"規制", BoardIcon::Restriction, trafficData().hasRestrictionCount ? trafficData().restrictionCount : trafficData().roadClosed, blue},
-      };
-      for (int i=0; i<3; ++i) {
-        const int x=60+i*386;
-        d.fillRoundRect(x,190,366,86,13,control);
-        drawBoardIcon(d,tiles[i].icon,x+18,219,tiles[i].color);
-        d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(muted,control); d.drawString(tiles[i].label,x+52,202);
-        char value[12]; snprintf(value,sizeof(value),"%lu",(unsigned long)tiles[i].count);
-        d.setFont(&fonts::lgfxJapanGothic_40); d.setTextColor(tiles[i].color,control); d.drawString(value,x+52,226);
-      }
-      if (!trafficIncidentsPage_) {
-        d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(muted,panel);
-        d.drawString("報告のある高速道路",62,294);
-        if (trafficIncidentWaiting_) {
-          d.setTextDatum(lgfx::textdatum_t::top_right); d.setTextColor(amber,panel);
-          d.drawString("更新待ち · 前回データを表示",1208,294);
-          d.setTextDatum(lgfx::textdatum_t::top_left);
-        }
-        constexpr int pageSize=6;
-        const int pages=std::max(1,(trafficData().roadCount+pageSize-1)/pageSize);
-        trafficListPage_=std::min<uint16_t>(trafficListPage_,pages-1);
-        const int start=trafficListPage_*pageSize, end=std::min<int>(trafficData().roadCount,start+pageSize);
-        for(int i=start;i<end;++i) {
-          const auto& road=trafficData().roads[i];
-          const int col=(i-start)%2,row=(i-start)/2,x=60+col*586,y=324+row*84;
-          const uint16_t state=road.roadClosed?red:road.accident?red:road.congestion?amber:road.restrictions?blue:muted;
-          d.fillRoundRect(x,y,566,74,10,control);
-          d.fillRoundRect(x+12,y+16,94,36,7,state);
-          d.setTextDatum(lgfx::textdatum_t::middle_center); d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(bg,state);
-          drawFitted(road.roadNumber[0]?road.roadNumber:"高速",x+59,y+34,84);
-          d.setTextDatum(lgfx::textdatum_t::top_left); d.setTextColor(white,control); d.setFont(&fonts::lgfxJapanGothic_20);
-          drawFitted(road.name[0]?road.name:"周辺道路",x+120,y+10,428);
-          // The summary card opens the incidents represented by this road.
-          d.setFont(&fonts::lgfxJapanGothic_16);
-          const struct { const char* label; uint32_t count; BoardIcon icon; uint16_t color; } chips[] = {
-            {"渋滞",road.congestion,BoardIcon::Jam,amber},
-            {"事故",road.accident,BoardIcon::Accident,red},
-            {"規制",road.restrictions,BoardIcon::Restriction,blue},
-          };
-          for(int chip=0;chip<3;++chip) {
-            const int cx=x+120+chip*76;
-            drawBoardIcon(d,chips[chip].icon,cx,y+46,chips[chip].color);
-            char count[8]; snprintf(count,sizeof(count),"%lu",(unsigned long)chips[chip].count);
-            d.setTextColor(chips[chip].count?chips[chip].color:muted,control);
-            d.drawString(count,cx+24,y+48);
-          }
-          if(road.hasMaxDelay || road.hasMaxAffected) {
-            char impact[72]="";
-            if(road.hasMaxDelay) snprintf(impact,sizeof(impact),"最大遅延 %ld分",(long)((road.maxDelayS+30)/60));
-            if(road.hasMaxAffected) { const size_t used=strlen(impact); snprintf(impact+used,sizeof(impact)-used,"%s最大影響 %.1fkm",used?"  ":"",road.maxAffectedM/1000.0); }
-            d.setTextColor(state,control); drawFitted(impact,x+350,y+46,205);
-          }
-        }
-        if (!trafficData().roadCount) { d.setTextColor(muted,panel); d.drawString("周辺高速に報告なし",62,340); }
-      } else {
-        d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(muted,panel);
-        uint32_t expectedCount=trafficData().matched;
-        const char* detailTitle=trafficData().areaName[0]?trafficData().areaName:"事故・規制";
-        if(trafficRoadNumber_[0]) {
-          detailTitle=trafficRoadNumber_;
-          for(uint16_t i=0;i<trafficData().roadCount;++i)
-            if(!std::strcmp(trafficData().roads[i].roadNumber,trafficRoadNumber_)) { expectedCount=trafficData().roads[i].total; break; }
-        } else if(trafficCategoryFilter_==1) { detailTitle="渋滞";expectedCount=trafficData().congestion; }
-        else if(trafficCategoryFilter_==2) { detailTitle="事故";expectedCount=trafficData().accident; }
-        else if(trafficCategoryFilter_==3) { detailTitle="規制";expectedCount=trafficData().restrictionCount; }
-        drawFitted(detailTitle,62,294,820);
-        if (trafficIncidentWaiting_) {
-          d.setTextDatum(lgfx::textdatum_t::top_right); d.setTextColor(amber,panel);
-          d.drawString("更新待ち · 前回データを表示",1208,294);
-          d.setTextDatum(lgfx::textdatum_t::top_left);
-        }
-        constexpr int pageSize=4;
-        int filteredCount=0;
-        for(uint16_t i=0;i<trafficData().count;++i) {
-          const auto& item=trafficData().items[i]; bool include=true;
-          if(trafficRoadIndex_>=0) include=item.includesRoad(static_cast<uint16_t>(trafficRoadIndex_));
-          else if(trafficCategoryFilter_==1) include=item.category==tab5::TrafficIncidentCategory::Congestion;
-          else if(trafficCategoryFilter_==2) include=item.category==tab5::TrafficIncidentCategory::Accident;
-          else if(trafficCategoryFilter_==3) include=item.category==tab5::TrafficIncidentCategory::Roadworks || item.category==tab5::TrafficIncidentCategory::LaneClosed || item.category==tab5::TrafficIncidentCategory::RoadClosed;
-          if(include) ++filteredCount;
-        }
-        const int pages=std::max(1,(filteredCount+pageSize-1)/pageSize);
-        trafficListPage_=std::min<uint16_t>(trafficListPage_,pages-1);
-        const int start=trafficListPage_*pageSize, end=std::min<int>(filteredCount,start+pageSize);
-        int visibleIndex=0;
-        for(uint16_t i=0;i<trafficData().count && visibleIndex<end;++i) {
-          const auto& item=trafficData().items[i]; bool include=true;
-          if(trafficRoadIndex_>=0) include=item.includesRoad(static_cast<uint16_t>(trafficRoadIndex_));
-          else if(trafficCategoryFilter_==1) include=item.category==tab5::TrafficIncidentCategory::Congestion;
-          else if(trafficCategoryFilter_==2) include=item.category==tab5::TrafficIncidentCategory::Accident;
-          else if(trafficCategoryFilter_==3) include=item.category==tab5::TrafficIncidentCategory::Roadworks || item.category==tab5::TrafficIncidentCategory::LaneClosed || item.category==tab5::TrafficIncidentCategory::RoadClosed;
-          if(!include) continue;
-          if(visibleIndex++<start) continue;
-          const int y=324+(visibleIndex-1-start)*64;
-          const char* category="その他"; uint16_t color=muted;
-          switch(item.category) {
-            case tab5::TrafficIncidentCategory::Accident: category="事故"; color=red; break;
-            case tab5::TrafficIncidentCategory::Congestion: category="渋滞"; color=amber; break;
-            case tab5::TrafficIncidentCategory::RoadClosed: category="通行止"; color=red; break;
-            case tab5::TrafficIncidentCategory::Roadworks: category="工事"; color=blue; break;
-            case tab5::TrafficIncidentCategory::LaneClosed: category="車線規制"; color=blue; break;
-            case tab5::TrafficIncidentCategory::Other: category="その他"; color=muted; break;
-            case tab5::TrafficIncidentCategory::Unknown: category="不明"; color=muted; break;
-            default: break;
-          }
-          d.fillRoundRect(60,y,112,48,9,color); d.setTextDatum(lgfx::textdatum_t::middle_center);
-          d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(bg,color); drawFitted(category,116,y+24,100);
-          d.setTextDatum(lgfx::textdatum_t::top_left); d.setTextColor(white,panel);
-          char heading[256]; snprintf(heading,sizeof(heading),"%s%s%s%s%s%s%s",item.roadNumber[0]?item.roadNumber:"場所不明",item.direction[0]?"・":"",item.direction,item.from[0]?"  ":"",item.from,item.to[0]?" → ":"",item.to);
-          d.setFont(&fonts::lgfxJapanGothic_20); drawFitted(heading,190,y+3,980);
-          d.setFont(&fonts::lgfxJapanGothic_16); d.setTextColor(muted,panel);
-          char impact[96]=""; if(item.hasLength) snprintf(impact,sizeof(impact),"影響 %.1fkm",item.lengthM/1000.0);
-          if(item.hasDelay) { const size_t used=strlen(impact); snprintf(impact+used,sizeof(impact)-used,"%s遅延 %ld分",used?"  ":"",(long)((item.delayS+30)/60)); }
-          drawFitted(impact,190,y+34,980);
-        }
-        if(!filteredCount) { d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(muted,panel); d.drawString("該当する報告はありません",62,344); }
-        if(!trafficIncidentWaiting_) { char note[48]; snprintf(note,sizeof(note),"%lu件",(unsigned long)expectedCount); d.setFont(&fonts::lgfxJapanGothic_16); d.setTextColor(muted,panel); d.drawString(note,1070,294); }
-      }
+      trafficListPage_ = std::min<uint16_t>(trafficListPage_, trafficPageCount() - 1);
+      if (trafficPage_ == TrafficPage::Roads) drawTrafficRoads();
+      else drawTrafficIncidents();
     }
-    char fetched[24], nextFetch[24], footer[360]; int64_t fetchedEpoch=0,nextEpoch=0;
-    epochDateTimeText(tab5::detail::timestamp(common.fetchedAt,fetchedEpoch)?fetchedEpoch:0,fetched,sizeof(fetched));
-    if(!tab5::detail::timestamp(common.nextFetchAt,nextEpoch)) nextEpoch=0;
-    if(deadline && static_cast<int32_t>(deadline-millis())>0) nextEpoch=time(nullptr)+(deadline-millis())/1000u;
-    epochDateTimeText(nextEpoch,nextFetch,sizeof(nextFetch));
-    d.setFont(&fonts::lgfxJapanGothic_16); d.setTextColor(muted,panel);
-    snprintf(footer,sizeof(footer),"%s 取得 %s   次回 %s   %s%s",common.mode==tab5::TrafficMode::Replay?"REPLAY":"LIVE",fetched,nextFetch,common.attribution[0]?common.attribution:"TomTom",waiting?"  更新待ち":"");
-    drawFitted(footer,62,582,1140);
-  }
-  uint16_t visibleTrafficIncidentCount() const {
-    uint16_t count=0;
-    for(uint16_t i=0;i<trafficData().count;++i) {
-      const auto& item=trafficData().items[i]; bool include=true;
-      if(trafficRoadIndex_>=0) include=item.includesRoad(static_cast<uint16_t>(trafficRoadIndex_));
-      else if(trafficCategoryFilter_==1) include=item.category==tab5::TrafficIncidentCategory::Congestion;
-      else if(trafficCategoryFilter_==2) include=item.category==tab5::TrafficIncidentCategory::Accident;
-      else if(trafficCategoryFilter_==3) include=item.category==tab5::TrafficIncidentCategory::Roadworks || item.category==tab5::TrafficIncidentCategory::LaneClosed || item.category==tab5::TrafficIncidentCategory::RoadClosed;
-      if(include) ++count;
-    }
-    return count;
+    char fetched[24], nextFetch[24], footer[360];
+    int64_t fetchedEpoch = 0, nextEpoch = 0;
+    epochDateTimeText(tab5::detail::timestamp(common.fetchedAt, fetchedEpoch) ? fetchedEpoch : 0, fetched, sizeof(fetched));
+    if (!tab5::detail::timestamp(common.nextFetchAt, nextEpoch)) nextEpoch = 0;
+    if (deadline && static_cast<int32_t>(deadline - millis()) > 0) nextEpoch = time(nullptr) + (deadline - millis()) / 1000u;
+    epochDateTimeText(nextEpoch, nextFetch, sizeof(nextFetch));
+    d.setTextDatum(lgfx::textdatum_t::top_left);
+    d.setFont(&fonts::lgfxJapanGothic_20);
+    d.setTextColor(waiting ? amber : muted, panel);
+    snprintf(footer, sizeof(footer), "%s  取得 %s   次回 %s   %s%s",
+             common.valid && common.mode == tab5::TrafficMode::Replay ? "REPLAY" : "LIVE",
+             fetched, nextFetch, common.attribution[0] ? common.attribution : "TomTom",
+             waiting ? "  更新待ち" : "");
+    drawFitted(footer, 62, 576, 1140);
   }
 
   static bool nextJmaLine(const char* text, size_t length, size_t& offset, size_t& start,
@@ -1887,12 +1968,21 @@ class App {
     drawBoardButton(tab5::diagnostic, "端末情報", BoardIcon::Info, control, white);
   }
   void drawTrafficControls() {
-    M5.Display.fillRect(24, 630, 1232, 80, bg);
-    const int count = trafficIncidentsPage_ ? visibleTrafficIncidentCount() : trafficData().roadCount;
-    const int pageSize = trafficIncidentsPage_ ? 4 : 6;
-    const int pages = std::max(1, (count + pageSize - 1) / pageSize);
-    char page[32]; snprintf(page,sizeof(page),"ページ %d/%d",std::min<int>(trafficListPage_+1,pages),pages);
-    drawBoardButton(tab5::pages, page, BoardIcon::Compare, control, white);
+    auto& d = M5.Display;
+    d.fillRect(24, 630, 1232, 80, bg);
+    if (trafficPage_ != TrafficPage::Overview) {
+      drawBoardButton(trafficBack, "戻る", BoardIcon::Back, control, white);
+      const int pages = trafficPageCount();
+      drawBoardButton(trafficPrevious, "前へ", BoardIcon::Back, control, trafficListPage_ ? white : muted);
+      drawBoardButton(trafficNext, "次へ", BoardIcon::Compare, control,
+                      trafficListPage_ + 1 < pages ? white : muted);
+      char page[24];
+      snprintf(page, sizeof(page), "%d / %d", std::min<int>(trafficListPage_ + 1, pages), pages);
+      d.setTextDatum(lgfx::textdatum_t::middle_center);
+      d.setFont(&fonts::lgfxJapanGothic_28);
+      d.setTextColor(white, bg);
+      drawFitted(page, 756, 672, 150);
+    }
     drawBoardButton(tab5::diagnostic, "端末情報", BoardIcon::Info, control, white);
   }
   void drawSetup() {
@@ -2242,7 +2332,7 @@ class App {
           const uint32_t next = trafficIncidentNextFetchAt_;
           const uint32_t expiry = trafficIncidentExpiresAt_;
           Serial.printf("TAB5 TRAFFIC visible=%u page=%s status=%s loading=%u next_s=%lu display_s=%lu\n",
-            unsigned(trafficMode_ && !diagnostic_), trafficIncidentsPage_ ? "incidents" : "highways", result,
+            unsigned(trafficMode_ && !diagnostic_), trafficPage_ == TrafficPage::Overview ? "overview" : trafficPage_ == TrafficPage::Roads ? "highways" : "incidents", result,
             unsigned(loadingMarker() != LoadingMarker::None),
             static_cast<unsigned long>(next && static_cast<int32_t>(next - now) > 0 ? (next - now) / 1000u : 0),
             static_cast<unsigned long>(expiry && static_cast<int32_t>(expiry - now) > 0 ? (expiry - now) / 1000u : 0));
@@ -3415,11 +3505,17 @@ class App {
     }
     if (trafficNav.has(x, y)) {
       if (trafficMode_) {
-        if(trafficIncidentsPage_ || trafficRoadIndex_>=0 || trafficCategoryFilter_>=0) { trafficIncidentsPage_=false; trafficRoadIndex_=-1; trafficRoadNumber_[0]=0; trafficCategoryFilter_=-1; trafficListPage_=0; redraw(); }
+        if (trafficPage_ != TrafficPage::Overview) {
+          showTrafficPage(TrafficPage::Overview);
+          redraw();
+        }
         return;
       }
-      trafficMode_=true; weatherMode_=false; weatherVisibleRequested_=false; favoritePage_=FavoritePage::Closed;
-      trafficIncidentsPage_=false; trafficRoadIndex_=-1; trafficRoadNumber_[0]=0; trafficCategoryFilter_=-1; trafficListPage_=0;
+      trafficMode_ = true;
+      showTrafficPage(TrafficPage::Overview);
+      weatherMode_ = false;
+      weatherVisibleRequested_ = false;
+      favoritePage_ = FavoritePage::Closed;
       favoriteViewing_ = false;
       favoriteViewingRequested_ = false;
       trafficVisibleRequested_=true;
@@ -3463,40 +3559,63 @@ class App {
       return;
     }
     if (trafficMode_) {
-      if (y>=104 && y<160 && ((x>=40 && x<310) || (x>=324 && x<594))) {
-        const bool nextPage = x>=324;
-        if (trafficIncidentsPage_ == nextPage) {
-          if(trafficRoadIndex_>=0 || trafficCategoryFilter_>=0) { trafficRoadIndex_=-1; trafficRoadNumber_[0]=0; trafficCategoryFilter_=-1; trafficListPage_=0; redraw(); }
-          return;
+      if (trafficRefresh.has(x, y)) {
+        if (loadingMarker() == LoadingMarker::None) {
+          requestVisibleTraffic();
+          redraw();
         }
-        if(nextPage) { trafficRoadIndex_=-1; trafficRoadNumber_[0]=0; trafficCategoryFilter_=-1; }
-        trafficIncidentsPage_=nextPage; trafficListPage_=0;
-        if(!nextPage) { trafficRoadIndex_=-1; trafficRoadNumber_[0]=0; trafficCategoryFilter_=-1; }
-        redraw(); return;
-      }
-      if (y>=104 && y<160 && x>=1020) {
-        if (loadingMarker() == LoadingMarker::None) { requestVisibleTraffic(); redraw(); }
         return;
       }
-      if (tab5::pages.has(x,y)) {
-        const int count=trafficIncidentsPage_?visibleTrafficIncidentCount():trafficData().roadCount;
-        const int size=trafficIncidentsPage_?4:6;
-        const int pages=std::max(1,(count+size-1)/size); trafficListPage_=(trafficListPage_+1)%pages; redraw(); return;
+      if (trafficPage_ != TrafficPage::Overview && trafficBack.has(x, y)) {
+        if (trafficPage_ == TrafficPage::Incidents && trafficRoadIndex_ >= 0)
+          showTrafficPage(TrafficPage::Roads, trafficRoadIndex_ / trafficRoadPageSize);
+        else
+          showTrafficPage(TrafficPage::Overview);
+        redraw();
+        return;
       }
-      if(!trafficIncidentsPage_ && y>=190 && y<276 && x>=60 && x<1218) {
-        const int tile=(x-60)/386;
-        if(tile>=0 && tile<3 && (x-60)%386<366) {
-          trafficCategoryFilter_=static_cast<int8_t>(tile+1); trafficRoadIndex_=-1;
-          trafficRoadNumber_[0]=0;
-          trafficIncidentsPage_=true; trafficListPage_=0; redraw(); return;
+      if (!trafficDataReady()) return;
+      if (trafficPage_ != TrafficPage::Overview) {
+        if (trafficPrevious.has(x, y) && trafficListPage_ > 0) {
+          --trafficListPage_;
+          redraw();
+          return;
+        }
+        if (trafficNext.has(x, y) && trafficListPage_ + 1 < trafficPageCount()) {
+          ++trafficListPage_;
+          redraw();
+          return;
         }
       }
-      if(!trafficIncidentsPage_ && y>=324 && y<576 && x>=60 && x<1212) {
-        const int col=(x-60)/586,row=(y-324)/84,index=trafficListPage_*6+row*2+col;
-        if(col<2 && row<3 && index<trafficData().roadCount && (x-60)%586<566 && (y-324)%84<74) {
-          trafficRoadIndex_=index;
-          strlcpy(trafficRoadNumber_,trafficData().roads[index].roadNumber,sizeof(trafficRoadNumber_));
-          trafficCategoryFilter_=-1; trafficIncidentsPage_=true; trafficListPage_=0; redraw(); return;
+      if (trafficPage_ == TrafficPage::Overview) {
+        if (trafficRoadsButton.has(x, y)) {
+          showTrafficPage(TrafficPage::Roads);
+          redraw();
+          return;
+        }
+        if (trafficAllButton.has(x, y)) {
+          showTrafficPage(TrafficPage::Incidents);
+          redraw();
+          return;
+        }
+        for (int i = 0; i < 3; ++i) {
+          if (trafficTile(i).has(x, y)) {
+            showTrafficPage(TrafficPage::Incidents);
+            trafficCategoryFilter_ = i + 1;
+            redraw();
+            return;
+          }
+        }
+      } else if (trafficPage_ == TrafficPage::Roads) {
+        for (int row = 0; row < trafficRoadPageSize; ++row) {
+          const int index = trafficListPage_ * trafficRoadPageSize + row;
+          if (index < trafficData().roadCount && trafficRoadRow(row).has(x, y)) {
+            showTrafficPage(TrafficPage::Incidents);
+            trafficRoadIndex_ = index;
+            strlcpy(trafficRoadNumber_, trafficData().roads[index].roadNumber, sizeof(trafficRoadNumber_));
+            redraw();
+            return;
+          }
         }
       }
       return;
@@ -3933,10 +4052,7 @@ class App {
                     break;
                   }
                 }
-                if (trafficRoadIndex_ < 0) {
-                  trafficRoadNumber_[0] = 0;
-                  trafficIncidentsPage_ = false;
-                }
+                if (trafficRoadIndex_ < 0) showTrafficPage(TrafficPage::Roads);
               }
               int64_t expiry = 0, next = 0;
               const int64_t wallNow = time(nullptr);
@@ -3952,7 +4068,6 @@ class App {
               } else if (hasExpiry && expiry <= wallNow) {
                 expireTrafficIncidents(true);
               }
-              trafficListPage_ = 0;
             }
             if (favoriteWork_ == FavoriteWork::TrafficIncidents) favoriteWork_ = FavoriteWork::None;
             repaint = repaint || trafficMode_;
