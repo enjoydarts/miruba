@@ -133,7 +133,7 @@ Use an independent source or operator survey to fill each verified route's origi
 | `TRAFFIC_PROFILE` | `kanto`; configured fallback/explicit fixed profile |
 | `TRAFFIC_LOCATION_MODE` | `nearby`; choose `fixed` for the original profile behavior |
 | `TRAFFIC_NEARBY_RADIUS_KM` | 30 km, bounded to 1–40, approximate box half-width and maximum route distance |
-| `TRAFFIC_LOCATION_MAX_AGE_S` | 1800 seconds; rejects older Vistink observations |
+| `TRAFFIC_LOCATION_MAX_AGE_S` | 86400 seconds; uses the most recently saved Vistink observation within 24 hours, matching weather location freshness |
 | `VISTINK_LOCATION_ORIGIN` / `VISTINK_LOCATION_READ_TOKEN` | Existing location origin and Workers read secret; needed by nearby mode |
 | `TRAFFIC_DISPLAY_MAX_AGE_S` | Unset; explicit positive approved lifetime, at most 86400 |
 | `TRAFFIC_ROUTE_INTERVAL_S` | 900 seconds or longer |

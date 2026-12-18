@@ -73,7 +73,7 @@ function evaluatePolicy(env: TrafficEnv, config: TrafficConfig): Policy {
     incidentsEnabled: !live || env.TRAFFIC_INCIDENTS_ENABLED === "true",
     maxAge: integer(env.TRAFFIC_DISPLAY_MAX_AGE_S || undefined, 0, 1, 86400),
     locationMode: locationMode(env), radiusKm: integer(env.TRAFFIC_NEARBY_RADIUS_KM, 30, 1, 40),
-    locationMaxAgeS: integer(env.TRAFFIC_LOCATION_MAX_AGE_S, 1800, 60, 86400),
+    locationMaxAgeS: integer(env.TRAFFIC_LOCATION_MAX_AGE_S, 86400, 60, 86400),
     routesReady: !live, incidentsReady: !live,
   };
   const invalid = (reason: string): Policy => ({ ...policy, valid: false, reason });
@@ -119,7 +119,7 @@ export function trafficConfigStatus(env: TrafficEnv): Policy {
   catch {
     return { enabled: false, valid: false, reason: "Invalid traffic configuration file", profile: "",
       routeInterval: 900, incidentInterval: 1800, routeLimit: 0, incidentLimit: 0, incidentsEnabled: false, maxAge: 0,
-      locationMode: "nearby", radiusKm: 30, locationMaxAgeS: 1800, routesReady: false, incidentsReady: false };
+      locationMode: "nearby", radiusKm: 30, locationMaxAgeS: 86400, routesReady: false, incidentsReady: false };
   }
 }
 

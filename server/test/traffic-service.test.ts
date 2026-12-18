@@ -174,7 +174,7 @@ describe("traffic service with synthetic providers", () => {
       TRAFFIC_ROUTING_MONTHLY_LIMIT: "0", VISTINK_LOCATION_ORIGIN: "https://vistink.test",
       VISTINK_LOCATION_READ_TOKEN: "synthetic-token" };
     const fetcher = vi.fn(async () => httpResponse({ latitude: 35.6, longitude: 139.7, label: null,
-      observedAt: new Date((nowS - 3600) * 1000).toISOString() }));
+      observedAt: new Date((nowS - 86401) * 1000).toISOString() }));
     const result = await getIncidents(nearby, "device", nowS, undefined, { fetchImpl: fetcher as typeof fetch });
     expect(result.body).toMatchObject({ status: "unavailable", counts: null });
     expect(fetcher).toHaveBeenCalledOnce();

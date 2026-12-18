@@ -33,8 +33,11 @@ describe("Vistink traffic location", () => {
     expect(result?.latitude).toBe(35.68);
     expect(String(fetchImpl.mock.calls[0]?.[0])).toBe("https://location.example/v1/location");
 
-    const stale = await getTrafficLocation(env, nowS, vi.fn(async () =>
+    const saved = await getTrafficLocation(env, nowS, vi.fn(async () =>
       locationResponse(35.68, 139.76, new Date((nowS - 1801) * 1000).toISOString())) as typeof fetch);
+    expect(saved).not.toBeNull();
+    const stale = await getTrafficLocation(env, nowS, vi.fn(async () =>
+      locationResponse(35.68, 139.76, new Date((nowS - 86401) * 1000).toISOString())) as typeof fetch);
     expect(stale).toBeNull();
     const outside = await getTrafficLocation(env, nowS, vi.fn(async () => locationResponse(48, 2)) as typeof fetch);
     expect(outside).toBeNull();

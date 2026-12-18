@@ -2,7 +2,7 @@ import type { Env } from "./env.ts";
 import type { TrafficAreaConfig, TrafficRouteConfig } from "./traffic-types.ts";
 import { locationOrigin, readLocation, type WeatherLocation } from "./weather.ts";
 
-const defaultLocationMaxAgeS = 1800;
+const defaultLocationMaxAgeS = 86400;
 const japan = { minLon: 122, maxLon: 154, minLat: 24, maxLat: 46 };
 const officialNumberIds = [
   1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 16, 17, 18, 19, 20, 21,
@@ -24,11 +24,21 @@ export async function getTrafficLocation(env: Env, nowS: number, fetchImpl: type
   if (!origin || !token || !Number.isSafeInteger(nowS)) return null;
   const uncached: typeof fetch = (input, init) => fetchImpl(input, { ...init, cache: "no-store" });
   const location = await readLocation(origin, token, uncached);
-  if (!location) return null;
+  if (!location) {
+    console.info({ event: "traffic_location_unavailable", reason: "read_failed" });
+    return null;
+  }
   const observedS = Date.parse(location.observedAt) / 1000;
   const configuredAge = env.TRAFFIC_LOCATION_MAX_AGE_S === undefined ? defaultLocationMaxAgeS : Number(env.TRAFFIC_LOCATION_MAX_AGE_S);
   const maxAge = Number.isSafeInteger(configuredAge) && configuredAge > 0 && configuredAge <= 86400 ? configuredAge : defaultLocationMaxAgeS;
-  if (nowS - observedS > maxAge || observedS - nowS > 300 || !inJapan(location.latitude, location.longitude)) return null;
+  if (nowS - observedS > maxAge) {
+    console.info({ event: "traffic_location_unavailable", reason: "stale" });
+    return null;
+  }
+  if (observedS - nowS > 300 || !inJapan(location.latitude, location.longitude)) {
+    console.info({ event: "traffic_location_unavailable", reason: "invalid_location" });
+    return null;
+  }
   return location;
 }
 
