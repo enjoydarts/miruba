@@ -5,7 +5,7 @@
 namespace miruba {
 
 enum class BoardIcon { None, Auto, Range, Refresh, Compare, Info, Pin, Unpin, Back, Wifi, Erase, Star, Search,
-                       Market, Weather, Traffic, Alert };
+                       Market, Weather, Traffic, Alert, Jam, Accident, Restriction };
 
 // Draw a font-independent 20x20 board icon. Coordinates are the box's top-left.
 inline void drawBoardIcon(M5GFX& d, BoardIcon icon, int x, int y, uint16_t color) {
@@ -96,6 +96,18 @@ inline void drawBoardIcon(M5GFX& d, BoardIcon icon, int x, int y, uint16_t color
     case BoardIcon::Alert:
       line(10, 2, 2, 17); line(2, 17, 18, 17); line(18, 17, 10, 2);
       line(10, 7, 10, 12); d.fillCircle(x + 10, y + 14, 1, color);
+      break;
+    case BoardIcon::Jam: // stopped traffic
+      rect(2, 5, 16, 12); line(6, 5, 6, 17); line(14, 5, 14, 17);
+      line(9, 8, 11, 8); line(9, 11, 11, 11); line(9, 14, 11, 14);
+      break;
+    case BoardIcon::Accident: // impact mark
+      line(10, 2, 10, 7); line(10, 13, 10, 18); line(2, 10, 7, 10); line(13, 10, 18, 10);
+      line(4, 4, 8, 8); line(12, 12, 16, 16); line(16, 4, 12, 8); line(8, 12, 4, 16);
+      break;
+    case BoardIcon::Restriction: // road barrier
+      line(3, 4, 17, 4); line(3, 16, 17, 16); line(5, 4, 5, 16); line(15, 4, 15, 16);
+      line(6, 10, 9, 7); line(9, 7, 12, 10); line(12, 10, 14, 8);
       break;
   }
 }
