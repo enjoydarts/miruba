@@ -58,6 +58,27 @@ struct TrafficIncidentSnapshot {
   bool roadsTruncated = false, hasRestrictionCount = false;
   uint32_t restrictionCount = 0;
 };
+struct TrafficFullIncident : TrafficIncident {
+  uint32_t roadMask[4]{};
+  bool includesRoad(uint16_t index) const {
+    return index < 128 && (roadMask[index / 32] & (uint32_t{1} << (index % 32))) != 0;
+  }
+};
+struct TrafficFullRoadSummary {
+  char roadNumber[17]{}, name[97]{};
+  uint32_t total = 0, congestion = 0, accident = 0, restrictions = 0, roadClosed = 0;
+  int32_t maxDelayS = 0, maxAffectedM = 0;
+  bool hasMaxDelay = false, hasMaxAffected = false;
+};
+struct TrafficFullSnapshot {
+  TrafficSnapshot common{};
+  char areaId[33]{}, areaName[97]{};
+  bool hasCounts = false, truncated = false, roadsTruncated = false, hasRestrictionCount = false;
+  uint32_t all = 0, matched = 0, congestion = 0, accident = 0, roadClosed = 0, restrictionCount = 0;
+  detail::JsonVector<TrafficFullIncident> items;
+  detail::JsonVector<TrafficFullRoadSummary> roads;
+  uint16_t count = 0, roadCount = 0;
+};
 namespace traffic_detail {
 inline bool copyText(const detail::Json* value, char* output, size_t size, bool nullable = false) {
   if (!value) return false;
@@ -275,5 +296,95 @@ inline bool decodeTrafficIncidents(const char* data,size_t size,TrafficIncidentS
 }
 inline bool decodeNearbyTraffic(const char* data,size_t size,TrafficIncidentSnapshot& result) {
   return decodeTrafficIncidents(data,size,result,true);
+}
+inline bool decodeTrafficFull(const char* data, size_t size, TrafficFullSnapshot& result) {
+  if (!data || !size || size > 4u * 1024u * 1024u) return false;
+  std::unique_ptr<TrafficFullSnapshot> storage(new (std::nothrow) TrafficFullSnapshot{});
+  if (!storage) return false;
+  auto& parsed = *storage;
+  detail::Json root;
+  detail::Parser parser(data, size);
+  auto rowCallback = [&](const char* key, const detail::Json& item) {
+    if (!std::strcmp(key, "roads")) {
+      if (parsed.roadCount >= 128 || !detail::exactKeys(item,{"road_number","name","total","congestion","accident","restrictions","road_closed","max_delay_s","max_affected_m"})) return false;
+      TrafficFullRoadSummary row;
+      if (!traffic_detail::copyText(item.get("road_number"),row.roadNumber,sizeof(row.roadNumber)) || !row.roadNumber[0] ||
+          !traffic_detail::copyText(item.get("name"),row.name,sizeof(row.name),true) ||
+          !traffic_detail::unsignedCount(item.get("total"),row.total) || !row.total ||
+          !traffic_detail::unsignedCount(item.get("congestion"),row.congestion) ||
+          !traffic_detail::unsignedCount(item.get("accident"),row.accident) ||
+          !traffic_detail::unsignedCount(item.get("restrictions"),row.restrictions) ||
+          !traffic_detail::unsignedCount(item.get("road_closed"),row.roadClosed) ||
+          !traffic_detail::optionalInt(item.get("max_delay_s"),row.maxDelayS,row.hasMaxDelay) ||
+          !traffic_detail::optionalInt(item.get("max_affected_m"),row.maxAffectedM,row.hasMaxAffected) ||
+          row.congestion > row.total || row.accident > row.total || row.restrictions > row.total || row.roadClosed > row.restrictions) return false;
+      for (const auto& old : parsed.roads) if (!std::strcmp(old.roadNumber,row.roadNumber)) return false;
+      parsed.roads.push_back(row); ++parsed.roadCount; return true;
+    }
+    if (parsed.count >= 4096 || !detail::exactKeys(item,{"id","category","road_number","from","to","direction","length_m","delay_s","last_report_at","road_indices"})) return false;
+    TrafficFullIncident row; const char* category = nullptr;
+    if (!traffic_detail::copyText(item.get("id"),row.id,sizeof(row.id)) || !detail::text(item.get("category"),category) ||
+        !traffic_detail::copyText(item.get("road_number"),row.roadNumber,sizeof(row.roadNumber),true) ||
+        !traffic_detail::copyText(item.get("from"),row.from,sizeof(row.from),true) ||
+        !traffic_detail::copyText(item.get("to"),row.to,sizeof(row.to),true) ||
+        !traffic_detail::copyText(item.get("direction"),row.direction,sizeof(row.direction),true) ||
+        !traffic_detail::optionalInt(item.get("length_m"),row.lengthM,row.hasLength) ||
+        !traffic_detail::optionalInt(item.get("delay_s"),row.delayS,row.hasDelay) ||
+        !traffic_detail::copyText(item.get("last_report_at"),row.lastReportAt,sizeof(row.lastReportAt),true)) return false;
+    int64_t reportAt = 0;
+    if (row.lastReportAt[0] && !detail::timestamp(row.lastReportAt,reportAt)) return false;
+    if (!std::strcmp(category,"accident")) row.category=TrafficIncidentCategory::Accident;
+    else if (!std::strcmp(category,"congestion")) row.category=TrafficIncidentCategory::Congestion;
+    else if (!std::strcmp(category,"roadworks")) row.category=TrafficIncidentCategory::Roadworks;
+    else if (!std::strcmp(category,"lane_closed")) row.category=TrafficIncidentCategory::LaneClosed;
+    else if (!std::strcmp(category,"road_closed")) row.category=TrafficIncidentCategory::RoadClosed;
+    else if (!std::strcmp(category,"other")) row.category=TrafficIncidentCategory::Other;
+    else if (!std::strcmp(category,"unknown")) row.category=TrafficIncidentCategory::Unknown;
+    else return false;
+    const auto* indices = item.get("road_indices");
+    if (!indices || indices->type != detail::Json::Array || indices->array.empty() || indices->array.size() > 128) return false;
+    for (const auto& index : indices->array) {
+      if (index.type != detail::Json::Number || index.number < 0 || index.number >= 128) return false;
+      const auto i = static_cast<uint16_t>(index.number);
+      const uint32_t bit = uint32_t{1} << (i % 32);
+      if (row.roadMask[i / 32] & bit) return false;
+      row.roadMask[i / 32] |= bit;
+    }
+    for (const auto& old : parsed.items) if (!std::strcmp(old.id,row.id)) return false;
+    parsed.items.push_back(row); ++parsed.count; return true;
+  };
+  if (!parser.parseStreamingArrays(root,"roads","items",rowCallback) || root.type != detail::Json::Object ||
+      !detail::exactKeys(root,{"version","source","mode","profile_id","status","fetched_at","display_until","next_fetch_at","attribution","area_id","area_name","counts","items","truncated","roads","roads_truncated","restriction_count"})) return false;
+  if (!traffic_detail::common(root,parsed.common) ||
+      !traffic_detail::copyText(root.get("area_id"),parsed.areaId,sizeof(parsed.areaId),true) ||
+      !traffic_detail::copyText(root.get("area_name"),parsed.areaName,sizeof(parsed.areaName),true)) return false;
+  const auto* counts = root.get("counts"); const auto* truncated = root.get("truncated");
+  const auto* roadsTruncated = root.get("roads_truncated"); int32_t restrictions = 0;
+  if (!counts || !truncated || truncated->type != detail::Json::Bool || truncated->boolean ||
+      !roadsTruncated || roadsTruncated->type != detail::Json::Bool || roadsTruncated->boolean ||
+      !traffic_detail::optionalInt(root.get("restriction_count"),restrictions,parsed.hasRestrictionCount)) return false;
+  parsed.truncated = false; parsed.roadsTruncated = false;
+  const bool success = parsed.common.status == TrafficStatus::Ok || parsed.common.status == TrafficStatus::Partial;
+  if (!success) {
+    if ((parsed.common.status != TrafficStatus::Unavailable && parsed.common.status != TrafficStatus::Disabled) ||
+        counts->type != detail::Json::Null || parsed.hasRestrictionCount || parsed.count || parsed.roadCount ||
+        parsed.common.fetchedAt[0] || parsed.common.displayUntil[0]) return false;
+  } else {
+    parsed.hasCounts = true;
+    parsed.restrictionCount = static_cast<uint32_t>(restrictions);
+    if (counts->type != detail::Json::Object ||
+        !traffic_detail::unsignedCount(counts->get("all"),parsed.all) || !traffic_detail::unsignedCount(counts->get("matched"),parsed.matched) ||
+        !traffic_detail::unsignedCount(counts->get("congestion"),parsed.congestion) || !traffic_detail::unsignedCount(counts->get("accident"),parsed.accident) ||
+        !traffic_detail::unsignedCount(counts->get("road_closed"),parsed.roadClosed) || counts->object.size() != 5 ||
+        !parsed.hasRestrictionCount || !parsed.common.fetchedAt[0] || !parsed.common.nextFetchAt[0] || parsed.matched > parsed.all ||
+      parsed.restrictionCount > parsed.matched || parsed.roadClosed > parsed.restrictionCount || parsed.count != parsed.matched ||
+        (parsed.common.mode == TrafficMode::Replay && !parsed.common.displayUntil[0])) return false;
+  }
+  for (const auto& item : parsed.items)
+    for (uint16_t i = parsed.roadCount; i < 128; ++i)
+      if (item.includesRoad(i)) return false;
+  parsed.common.valid = true;
+  result = std::move(parsed);
+  return true;
 }
 }

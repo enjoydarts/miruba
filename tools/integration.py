@@ -222,7 +222,20 @@ def traffic_replay(port, token, decoder):
     ).validate(data)
     assert len(data["roads"]) <= 20 and len(data["items"]) <= 20
     subprocess.run([decoder, "nearby"], input=dashboard, check=True)
-    print("Worker synthetic traffic dashboard, legacy traffic, OpenAPI and Tab5 wire decoder: OK")
+    time.sleep(1.05)
+    full = expect(port, "/v1/traffic/nearby/full", 200, token)
+    full_data = json.loads(full)
+    Draft202012Validator(
+        {"components": CONTRACT["components"], "$ref": "#/components/schemas/TrafficNearbyFull"},
+        format_checker=FormatChecker(),
+    ).validate(full_data)
+    assert len(full) <= 4 * 1024 * 1024
+    assert not full_data["truncated"] and not full_data["roads_truncated"]
+    assert len(full_data["items"]) == full_data["counts"]["matched"]
+    assert all(item["road_indices"] and all(0 <= index < len(full_data["roads"])
+               for index in item["road_indices"]) for item in full_data["items"])
+    subprocess.run([decoder, "nearby-full"], input=full, check=True)
+    print("Worker synthetic traffic dashboard, full details, legacy traffic, OpenAPI and Tab5 wire decoder: OK")
 
 
 def max_live_board(env, state, folder, decoder, weather_decoder):

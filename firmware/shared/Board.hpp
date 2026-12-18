@@ -310,6 +310,44 @@ class Parser {
 
  public:
   Parser(const char* data, size_t size) : p_(data), end_(data + size) {}
+  template <typename Callback>
+  bool parseStreamingArrays(Json& out, const char* first, const char* second, Callback callback) {
+    ws();
+    if (p_ == end_ || *p_++ != '{') return false;
+    out.type = Json::Object;
+    ws();
+    if (p_ < end_ && *p_ == '}') { ++p_; ws(); return p_ == end_; }
+    while (p_ < end_) {
+      std::string key;
+      if (!string(key)) return false;
+      for (const auto& old : out.object) if (old.first == key) return false;
+      ws(); if (p_ == end_ || *p_++ != ':') return false;
+      const bool streamed = key == first || key == second;
+      Json child;
+      if (streamed) {
+        ws(); if (p_ == end_ || *p_++ != '[') return false;
+        child.type = Json::Array;
+        ws();
+        if (p_ < end_ && *p_ == ']') ++p_;
+        else while (p_ < end_) {
+          Json row;
+          nodes_ = 0;
+          if (!value(row, 1) || !callback(key.c_str(), row)) return false;
+          ws(); if (p_ == end_) return false;
+          char c = *p_++;
+          if (c == ']') break;
+          if (c != ',') return false;
+        }
+      } else if (!value(child, 1)) return false;
+      out.object.emplace_back(std::move(key), std::move(child));
+      ws(); if (p_ == end_) return false;
+      char c = *p_++;
+      if (c == '}') break;
+      if (c != ',') return false;
+      ws();
+    }
+    ws(); return p_ == end_;
+  }
   bool parse(Json& out) {
     if (!value(out, 0))
       return false;

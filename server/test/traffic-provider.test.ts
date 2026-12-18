@@ -123,6 +123,10 @@ describe("traffic incident normalization", () => {
     expect(data.displayItems[e2Bit]?.id).toBe("event-0");
     expect(data.displayItems[e2Bit]?.road_number).toBe("E1");
     for (const road of data.roads) expect(road.item_mask).toBeLessThanOrEqual(2 ** data.displayItems.length - 1);
+    expect(data.fullItems).toHaveLength(24);
+    expect(data.fullRoads).toHaveLength(24);
+    expect(data.fullItems[0]?.road_indices).toHaveLength(2);
+    expect(data.fullRoads[0]).not.toHaveProperty("item_mask");
   });
 
   it("returns no inferred road rows for an empty provider result", () => {

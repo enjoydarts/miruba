@@ -3,9 +3,9 @@ import { loadTrafficConfig, selectTrafficProfile, type TrafficConfig } from "./t
 import { reserveTrafficRequest, setTrafficCooldown, pruneTrafficMetadata, type TrafficApi,
   type Reservation } from "./traffic-budget.ts";
 import { fetchRoute, fetchIncidents, fetchNearbyIncidents, isoTraffic, replayRoutes, replayIncidents, routeItem,
-  summarizeNearbyRoads, trafficReplayNames, type TrafficSettings, type ProviderResult } from "./traffic-provider.ts";
+  summarizeNearbyRoads, summarizeAllRoads, trafficReplayNames, type TrafficSettings, type ProviderResult } from "./traffic-provider.ts";
 import type { TrafficProfile, TrafficRouteItem, TrafficRouteSnapshot, TrafficIncidentSnapshot,
-  TrafficNearbySnapshot, TrafficProfilesSnapshot } from "./traffic-types.ts";
+  TrafficNearbySnapshot, TrafficNearbyFullSnapshot, TrafficProfilesSnapshot } from "./traffic-types.ts";
 import type { NearbyIncidentData } from "./traffic-provider.ts";
 import { getTrafficLocation, nearbyRoutes, nearbyTrafficArea, nearbyRoadNumbers } from "./traffic-location.ts";
 
@@ -279,7 +279,7 @@ export async function getTraffic(env: Env, deviceId: string, nowS: number, profi
 }
 
 async function getIncidentsInternal(env: Env, deviceId: string, nowS: number, profileId: string | undefined,
-  deps: TrafficDependencies, nearbyDashboard: boolean): Promise<TrafficResult<TrafficIncidentSnapshot | TrafficNearbySnapshot>> {
+  deps: TrafficDependencies, nearbyDashboard: boolean, fullNearby = false): Promise<TrafficResult<TrafficIncidentSnapshot | TrafficNearbySnapshot | TrafficNearbyFullSnapshot>> {
   if (denied(env, deviceId)) return error(403, "unauthorized");
   const config = configFor(deps);
   const selectedProfile = nearbyDashboard ? profileFrom(config, { ...env, TRAFFIC_LOCATION_MODE: "nearby" }, "nearby") : profileFrom(config, env, profileId);
@@ -288,8 +288,29 @@ async function getIncidentsInternal(env: Env, deviceId: string, nowS: number, pr
   const policy = evaluatePolicy(nearbyDashboard ? { ...env, TRAFFIC_LOCATION_MODE: "nearby" } : env, config);
   if (env.MARKET_MODE !== "live") {
     if (!policy.valid) return error(503, "not_ready");
-    const replay = replayIncidents(profile, env.TRAFFIC_REPLAY, nowS);
+    const replay = replayIncidents(profile, env.TRAFFIC_REPLAY, nowS, fullNearby);
     const summary = summarizeNearbyRoads(replay.items);
+    if (fullNearby) {
+      const roads = summarizeAllRoads(replay.items);
+      const indexes = new Map<string, number[]>();
+      roads.forEach((road, index) => replay.items.forEach(item => { if (item.road_number === road.road_number) {
+        const found = indexes.get(item.id) ?? []; found.push(index); indexes.set(item.id, found);
+      } }));
+      const fullItems = replay.items.filter(item => (indexes.get(item.id)?.length ?? 0) > 0)
+        .map(item => ({ ...item, road_indices: indexes.get(item.id)! }));
+      const fullCounts = replay.counts === null ? null : { ...replay.counts, matched: fullItems.length,
+        congestion: fullItems.filter(item => item.category === "congestion").length,
+        accident: fullItems.filter(item => item.category === "accident").length,
+        road_closed: fullItems.filter(item => item.category === "road_closed").length };
+      const body: TrafficNearbyFullSnapshot = { ...replay,
+        counts: fullCounts, items: fullItems,
+        roads, roads_truncated: false, restriction_count: replay.counts === null ? null : new Set(fullItems
+          .filter(item => ["roadworks", "lane_closed", "road_closed"].includes(item.category)).map(item => item.id)).size };
+      if (new TextEncoder().encode(JSON.stringify(body)).byteLength > 4 * 1024 * 1024)
+        return { status: 200, body: { ...replay, status: "unavailable", fetched_at: null, counts: null,
+          items: [], truncated: false, roads: [], roads_truncated: false, restriction_count: null } as TrafficNearbyFullSnapshot };
+      return { status: 200, body };
+    }
     return { status: 200, body: nearbyDashboard ? { ...replay, roads: summary.roads,
       roads_truncated: summary.roadsTruncated, restriction_count: replay.counts === null ? null : summary.restrictionCount } : replay };
   }
@@ -333,11 +354,20 @@ async function getIncidentsInternal(env: Env, deviceId: string, nowS: number, pr
   const roads = nearbyDashboard ? nearbyData.roads : [];
   const roadsTruncated = nearbyDashboard ? nearbyData.roadsTruncated : false;
   const restrictionCount = nearbyDashboard ? nearbyData.restrictionCount : 0;
-  const legacyData = { counts: result.data.counts, items: nearbyDashboard ? nearbyData.displayItems : result.data.items,
-    truncated: result.data.truncated };
+  const legacyData = { counts: result.data.counts, items: nearbyDashboard ?
+    (fullNearby ? nearbyData.fullItems : nearbyData.displayItems) : result.data.items,
+    truncated: fullNearby ? false : result.data.truncated };
   const body: TrafficIncidentSnapshot = { ...incidentEnvelope(profile, "ok", next), ...legacyData,
     fetched_at: isoTraffic(result.fetchedS), display_until: nearbyDashboard && policy.retainLastDisplay ? null :
       isoTraffic(result.displayUntilS), attribution: settings.attribution };
+  if (fullNearby) {
+    const fullBody: TrafficNearbyFullSnapshot = { ...body, ...legacyData, items: nearbyData.fullItems,
+      roads: nearbyData.fullRoads, roads_truncated: false, restriction_count: restrictionCount };
+    if (new TextEncoder().encode(JSON.stringify(fullBody)).byteLength > 4 * 1024 * 1024)
+      return { status: 200, body: { ...incidentEnvelope(profile, "unavailable", next), items: [], truncated: false,
+        roads: [], roads_truncated: false, restriction_count: null } };
+    return { status: 200, body: fullBody };
+  }
   return { status: 200, body: nearbyDashboard ? { ...body, roads, roads_truncated: roadsTruncated,
     restriction_count: restrictionCount } : body };
 }
@@ -350,4 +380,9 @@ export function getIncidents(env: Env, deviceId: string, nowS: number, profileId
 export function getNearbyTraffic(env: Env, deviceId: string, nowS: number,
   deps: TrafficDependencies = {}): Promise<TrafficResult<TrafficNearbySnapshot>> {
   return getIncidentsInternal(env, deviceId, nowS, undefined, deps, true) as Promise<TrafficResult<TrafficNearbySnapshot>>;
+}
+
+export function getNearbyTrafficFull(env: Env, deviceId: string, nowS: number,
+  deps: TrafficDependencies = {}): Promise<TrafficResult<TrafficNearbyFullSnapshot>> {
+  return getIncidentsInternal(env, deviceId, nowS, undefined, deps, true, true) as Promise<TrafficResult<TrafficNearbyFullSnapshot>>;
 }

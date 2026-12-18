@@ -27,7 +27,8 @@ struct FetchResult {
 
 namespace transport {
 
-enum class ContentMode : uint8_t { Json, Png };
+enum class ContentMode : uint8_t { Json, Png, TrafficJson };
+constexpr size_t maxTrafficBodyBytes = 4u * 1024u * 1024u;
 
 struct Transfer {
   uint8_t* buffer;
@@ -119,7 +120,9 @@ inline FetchResult fetchApi(const DeviceConfig& config, const char* path, esp_ht
                             uint8_t* buffer, size_t capacity, int timeoutMs = 5000,
                             transport::ContentMode contentMode = transport::ContentMode::Json,
                             char* observedAt = nullptr) {
-  if (!buffer || capacity == 0 || capacity > (contentMode == transport::ContentMode::Png ? 262144u : 32768u) ||
+  const size_t maxCapacity = contentMode == transport::ContentMode::Png ? 262144u :
+                             contentMode == transport::ContentMode::TrafficJson ? transport::maxTrafficBodyBytes : 32768u;
+  if (!buffer || capacity == 0 || capacity > maxCapacity ||
       std::strncmp(config.origin, "https://", 8) != 0 || !path || path[0] != '/' ||
       std::strlen(path) > 256) {
     return {FetchError::Protocol, 0, 0, 0};
@@ -182,12 +185,12 @@ inline FetchResult fetchApi(const DeviceConfig& config, const char* path, esp_ht
     if (result.status >= 300 && result.status < 400) {
       result.error = FetchError::TLS;
     } else if (result.status == 200 && (transfer.invalid ||
-               (contentMode == transport::ContentMode::Json ? !transfer.json : !transfer.png))) {
+               (contentMode == transport::ContentMode::Png ? !transfer.png : !transfer.json))) {
       result.error = FetchError::Protocol;
     } else if (result.status >= 400 && result.status < 600) {
       result.error = FetchError::None;
     } else if (result.error != FetchError::Timeout && code == ESP_OK) {
-      if (result.status == 200 && (contentMode == transport::ContentMode::Json ? transfer.json : transfer.png) &&
+      if (result.status == 200 && (contentMode == transport::ContentMode::Png ? transfer.png : transfer.json) &&
           (contentMode != transport::ContentMode::Png || transfer.observedAt[0]) && transfer.lengthPresent &&
           transfer.declared != 0 && transfer.length == transfer.declared &&
           esp_http_client_is_complete_data_received(client)) {

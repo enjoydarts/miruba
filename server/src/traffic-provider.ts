@@ -1,6 +1,6 @@
 import type { TrafficAreaConfig, TrafficProfile, TrafficRouteConfig, TrafficRouteItem,
   TrafficRouteSnapshot, TrafficIncidentSnapshot, TrafficIncidentItem,
-  TrafficNearbyRoad, IncidentCategory } from "./traffic-types.ts";
+  TrafficNearbyRoad, TrafficNearbyFullItem, IncidentCategory } from "./traffic-types.ts";
 import scenes from "../../fixtures/traffic/scenes.json" with { type: "json" };
 
 export type TrafficSettings = { apiKey: string; maxAgeS: number; attribution: string; retainLastDisplay?: boolean };
@@ -12,7 +12,8 @@ export type IncidentData = Pick<TrafficIncidentSnapshot, "items" | "truncated"> 
   counts: NonNullable<TrafficIncidentSnapshot["counts"]>;
 };
 export type NearbyIncidentData = IncidentData & { displayItems: TrafficIncidentItem[]; roads: TrafficNearbyRoad[];
-  roadsTruncated: boolean; restrictionCount: number };
+  roadsTruncated: boolean; restrictionCount: number; fullItems: TrafficNearbyFullItem[];
+  fullRoads: Array<Omit<TrafficNearbyRoad, "item_mask">> };
 
 type Point = [number, number];
 type RecordValue = Record<string, unknown>;
@@ -84,7 +85,7 @@ function incidentCounts(items: TrafficIncidentItem[], all: number): IncidentData
     road_closed: items.filter(item => item.category === "road_closed").length };
 }
 
-export function replayIncidents(profile: TrafficProfile, scene: string | undefined, nowS: number): TrafficIncidentSnapshot {
+export function replayIncidents(profile: TrafficProfile, scene: string | undefined, nowS: number, full = false): TrafficIncidentSnapshot {
   const fixture = replayScene(scene);
   const available = scene !== "unavailable" && !!profile.area;
   const items = available ? sortedIncidents(fixture.incidents.map(item => ({
@@ -94,7 +95,7 @@ export function replayIncidents(profile: TrafficProfile, scene: string | undefin
     status: available ? "ok" : "unavailable", fetched_at: available ? isoTraffic(nowS) : null,
     display_until: available ? isoTraffic(nowS + 1800) : null, next_fetch_at: isoTraffic(nowS + 1800),
     attribution: "SAMPLE / REPLAY", area_id: profile.area?.id ?? null, area_name: profile.area?.name ?? null,
-    counts: available ? incidentCounts(items, items.length) : null, items: items.slice(0, 20), truncated: items.length > 20 };
+    counts: available ? incidentCounts(items, items.length) : null, items: full ? items : items.slice(0, 20), truncated: full ? false : items.length > 20 };
 }
 
 // HTTP freshness and the operator-authorized last display lifetime are separate limits.
@@ -362,6 +363,26 @@ export function summarizeNearbyRoads(items: readonly TrafficIncidentItem[], disp
   return { roads, roadsTruncated: allRoads.length > 20, restrictionCount };
 }
 
+export function summarizeAllRoads(items: readonly TrafficIncidentItem[]): Array<Omit<TrafficNearbyRoad, "item_mask">> {
+  const roadEvents = new Map<string, Map<string, TrafficIncidentItem>>();
+  for (const item of items) {
+    if (!item.road_number) continue;
+    if (!roadEvents.has(item.road_number)) roadEvents.set(item.road_number, new Map());
+    roadEvents.get(item.road_number)!.set(item.id, item);
+  }
+  return [...roadEvents].map(([road_number, events]) => {
+    const rows = [...events.values()];
+    return { road_number, name: commonRoadNames[road_number] ?? null, total: rows.length,
+      congestion: rows.filter(item => item.category === "congestion").length,
+      accident: rows.filter(item => item.category === "accident").length,
+      restrictions: rows.filter(item => ["roadworks", "lane_closed", "road_closed"].includes(item.category)).length,
+      road_closed: rows.filter(item => item.category === "road_closed").length,
+      max_delay_s: rows.reduce<number | null>((max, item) => item.delay_s === null ? max : Math.max(max ?? 0, item.delay_s), null),
+      max_affected_m: rows.reduce<number | null>((max, item) => item.length_m === null ? max : Math.max(max ?? 0, item.length_m), null) };
+  }).sort((a, b) => b.road_closed - a.road_closed || b.accident - a.accident || b.total - a.total ||
+    a.road_number.localeCompare(b.road_number));
+}
+
 export function normalizeNearbyIncidents(value: unknown, allowedRoads: readonly string[], nowS: number): NearbyIncidentData | null {
   const raw = record(value)?.incidents;
   if (!Array.isArray(raw) || raw.length > 4096) return null;
@@ -414,8 +435,18 @@ export function normalizeNearbyIncidents(value: unknown, allowedRoads: readonly 
   }
   const displayItems = sortedIncidents([...selected.values()]);
   const summary = summarizeNearbyRoads(roadItems, displayItems);
+  const fullRoads = summarizeAllRoads(roadItems);
+  const roadIndices = new Map<string, number[]>();
+  for (const [index, road] of fullRoads.entries()) {
+    for (const item of roadMembership.get(road.road_number)?.keys() ?? []) {
+      const indices = roadIndices.get(item) ?? [];
+      indices.push(index);
+      roadIndices.set(item, indices);
+    }
+  }
+  const fullItems = sortedUnique.map(item => ({ ...item, road_indices: roadIndices.get(item.id) ?? [] }));
   return { counts: incidentCounts(sortedUnique, all.size), items: sortedUnique.slice(0, 20),
-    truncated: sortedUnique.length > 20, displayItems, ...summary };
+    truncated: sortedUnique.length > 20, displayItems, ...summary, fullItems, fullRoads };
 }
 
 export function normalizeIncidents(value: unknown, allowedRoads: readonly string[], nowS: number): IncidentData | null {

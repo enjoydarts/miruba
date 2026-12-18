@@ -7,7 +7,7 @@
 int main(int argc, char** argv) {
   if (argc != 2) return 2;
   const std::string body(std::istreambuf_iterator<char>(std::cin), {});
-  if (body.size() > 32768) return 1;
+  if (body.size() > 4u * 1024u * 1024u) return 1;
   const std::string kind = argv[1];
   if (kind == "routes") {
     tab5::TrafficSnapshot snapshot{};
@@ -20,6 +20,10 @@ int main(int argc, char** argv) {
   if (kind == "nearby") {
     tab5::TrafficIncidentSnapshot snapshot{};
     return tab5::decodeNearbyTraffic(body.data(), body.size(), snapshot) ? 0 : 1;
+  }
+  if (kind == "nearby-full") {
+    tab5::TrafficFullSnapshot snapshot{};
+    return tab5::decodeTrafficFull(body.data(), body.size(), snapshot) ? 0 : 1;
   }
   if (kind == "profiles") {
     tab5::TrafficProfiles profiles{};

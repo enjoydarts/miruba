@@ -263,12 +263,23 @@ describe("traffic device HTTP contract", () => {
       expect(response.headers.get("Cache-Control")).toBe("private, no-store, no-transform");
       expect(await response.json()).toMatchObject({ version: 1, mode: "replay", profile_id: "kanto" });
       expect((await call("/v1/traffic/nearby", false)).status).toBe(401);
+      expect((await call("/v1/traffic/nearby/full", false)).status).toBe(401);
       expect((await call("/v1/traffic/nearby?profile=kanto")).status).toBe(400);
+      expect((await call("/v1/traffic/nearby/full?profile=kanto")).status).toBe(400);
       const nearby = await call("/v1/traffic/nearby");
       expect(nearby.status).toBe(200);
       expect(await nearby.json()).toMatchObject({ profile_id: "nearby", roads: expect.arrayContaining([
         expect.objectContaining({ road_number: "E6", road_closed: 1 })]), roads_truncated: false,
         restriction_count: 3 });
+      const full = await call("/v1/traffic/nearby/full");
+      expect(full.status).toBe(200);
+      expect(full.headers.get("Content-Length")).toBe(String(new TextEncoder().encode(await full.clone().text()).length));
+      expect(full.headers.get("Cache-Control")).toBe("private, no-store, no-transform");
+      const fullBody = await full.json() as { items: Array<{ road_indices: number[] }>; roads: Array<Record<string, unknown>>;
+        truncated: boolean; roads_truncated: boolean };
+      expect(fullBody).toMatchObject({ truncated: false, roads_truncated: false });
+      expect(fullBody.items.every(item => item.road_indices.length > 0)).toBe(true);
+      expect(fullBody.roads.every(road => !("item_mask" in road))).toBe(true);
       await DB.prepare("UPDATE devices SET revoked_s=? WHERE device_id=?").bind(nowS, id).run();
       expect((await call("/v1/traffic/incidents")).status).toBe(401);
       expect(upstream).not.toHaveBeenCalled();

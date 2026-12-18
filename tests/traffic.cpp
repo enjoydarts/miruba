@@ -1,5 +1,6 @@
 #include <cassert>
 #include <cstring>
+#include <string>
 
 #include "../firmware/shared/Traffic.hpp"
 
@@ -27,6 +28,35 @@ int main() {
   assert(decodedIncidents.roads[1].itemMask == 1);
   assert(std::strcmp(decodedIncidents.roads[0].name, "東名高速") == 0 && !decodedIncidents.roads[1].hasMaxDelay);
   assert(decodedIncidents.hasRestrictionCount && decodedIncidents.restrictionCount == 1);
+  std::string full = R"({"version":1,"source":"tomtom","mode":"live","profile_id":"nearby","status":"ok","fetched_at":"2026-12-18T06:30:00Z","display_until":null,"next_fetch_at":"2026-12-18T07:00:00Z","attribution":"TomTom","area_id":"nearby","area_name":"現在地周辺","counts":{"all":21,"matched":21,"congestion":21,"accident":0,"road_closed":0},"items":[)";
+  for (int i = 0; i < 21; ++i) {
+    if (i) full += ',';
+    full += "{\"id\":\"incident-" + std::to_string(i) + "\",\"category\":\"congestion\",\"road_number\":\"E1\",\"from\":null,\"to\":null,\"direction\":null,\"length_m\":null,\"delay_s\":5,\"last_report_at\":null,\"road_indices\":[0]}";
+  }
+  full += R"(],"truncated":false,"roads":[{"road_number":"E1","name":"東名高速","total":21,"congestion":21,"accident":0,"restrictions":0,"road_closed":0,"max_delay_s":5,"max_affected_m":null}],"roads_truncated":false,"restriction_count":0})";
+  tab5::TrafficFullSnapshot fullSnapshot;
+  assert(tab5::decodeTrafficFull(full.data(), full.size(), fullSnapshot));
+  assert(fullSnapshot.count == 21 && fullSnapshot.roadCount == 1 && !fullSnapshot.common.displayUntil[0]);
+  assert(fullSnapshot.items[20].includesRoad(0) && !fullSnapshot.items[20].includesRoad(1));
+  auto badFull = full;
+  const auto indexStart = badFull.find("\"road_indices\":[0]");
+  assert(indexStart != std::string::npos);
+  badFull.replace(indexStart, std::strlen("\"road_indices\":[0]"), "\"road_indices\":[0,0]");
+  assert(!tab5::decodeTrafficFull(badFull.data(), badFull.size(), fullSnapshot));
+  assert(fullSnapshot.count == 21);
+  badFull = full;
+  const auto validIndex = badFull.find("\"road_indices\":[0]");
+  badFull.replace(validIndex, std::strlen("\"road_indices\":[0]"), "\"road_indices\":[128]");
+  assert(!tab5::decodeTrafficFull(badFull.data(), badFull.size(), fullSnapshot));
+  std::string oversized(4u * 1024u * 1024u + 1u, ' ');
+  assert(!tab5::decodeTrafficFull(oversized.data(), oversized.size(), fullSnapshot));
+  const char unavailableFull[] = R"({"version":1,"source":"tomtom","mode":"live","profile_id":"nearby","status":"unavailable","fetched_at":null,"display_until":null,"next_fetch_at":"2026-12-18T07:00:00Z","attribution":null,"area_id":"nearby","area_name":"現在地周辺","counts":null,"items":[],"truncated":false,"roads":[],"roads_truncated":false,"restriction_count":null})";
+  assert(tab5::decodeTrafficFull(unavailableFull, sizeof(unavailableFull) - 1, fullSnapshot));
+  assert(fullSnapshot.common.status == tab5::TrafficStatus::Unavailable && !fullSnapshot.hasCounts &&
+      !fullSnapshot.hasRestrictionCount && fullSnapshot.common.nextFetchAt[0]);
+  const char disabledFull[] = R"({"version":1,"source":"tomtom","mode":"live","profile_id":"nearby","status":"disabled","fetched_at":null,"display_until":null,"next_fetch_at":null,"attribution":null,"area_id":"nearby","area_name":"現在地周辺","counts":null,"items":[],"truncated":false,"roads":[],"roads_truncated":false,"restriction_count":null})";
+  assert(tab5::decodeTrafficFull(disabledFull, sizeof(disabledFull) - 1, fullSnapshot));
+  assert(fullSnapshot.common.status == tab5::TrafficStatus::Disabled && !fullSnapshot.common.nextFetchAt[0]);
   assert(!tab5::decodeTrafficIncidents(nearby, sizeof(nearby) - 1, decodedIncidents));
   assert(decodedIncidents.roadCount == 2);
   const char emptyNearby[] = R"({"version":1,"source":"tomtom","mode":"live","profile_id":"nearby","status":"ok","fetched_at":"2026-12-18T06:30:00Z","display_until":null,"next_fetch_at":"2026-12-18T07:00:00Z","attribution":"TomTom","area_id":"nearby","area_name":"現在地周辺","counts":{"all":4,"matched":0,"congestion":0,"accident":0,"road_closed":0},"items":[],"truncated":false,"roads":[],"roads_truncated":false,"restriction_count":0})";

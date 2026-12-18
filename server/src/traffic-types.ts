@@ -106,6 +106,12 @@ export interface TrafficNearbySnapshot extends TrafficIncidentSnapshot {
   restriction_count: number | null;
 }
 
+export interface TrafficNearbyFullItem extends TrafficIncidentItem { road_indices: number[] }
+export interface TrafficNearbyFullSnapshot extends Omit<TrafficNearbySnapshot, "items" | "roads"> {
+  items: TrafficNearbyFullItem[];
+  roads: Array<Omit<TrafficNearbyRoad, "item_mask">>;
+}
+
 export interface TrafficProfilesSnapshot {
   version: 1;
   mode: TrafficMode;
