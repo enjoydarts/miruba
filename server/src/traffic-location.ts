@@ -2,7 +2,7 @@ import type { Env } from "./env.ts";
 import type { TrafficAreaConfig, TrafficRouteConfig } from "./traffic-types.ts";
 import { locationOrigin, readLocation, type WeatherLocation } from "./weather.ts";
 
-const defaultLocationMaxAgeS = 86400;
+const defaultLocationMaxAgeS = 0;
 const japan = { minLon: 122, maxLon: 154, minLat: 24, maxLat: 46 };
 const officialNumberIds = [
   1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 16, 17, 18, 19, 20, 21,
@@ -30,8 +30,8 @@ export async function getTrafficLocation(env: Env, nowS: number, fetchImpl: type
   }
   const observedS = Date.parse(location.observedAt) / 1000;
   const configuredAge = env.TRAFFIC_LOCATION_MAX_AGE_S === undefined ? defaultLocationMaxAgeS : Number(env.TRAFFIC_LOCATION_MAX_AGE_S);
-  const maxAge = Number.isSafeInteger(configuredAge) && configuredAge > 0 && configuredAge <= 86400 ? configuredAge : defaultLocationMaxAgeS;
-  if (nowS - observedS > maxAge) {
+  const maxAge = Number.isSafeInteger(configuredAge) && configuredAge >= 0 && configuredAge <= 86400 ? configuredAge : defaultLocationMaxAgeS;
+  if (maxAge > 0 && nowS - observedS > maxAge) {
     console.info({ event: "traffic_location_unavailable", reason: "stale" });
     return null;
   }

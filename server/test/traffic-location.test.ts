@@ -24,7 +24,7 @@ function route(id: string, longitude: number, verified = true): TrafficRouteConf
 }
 
 describe("Vistink traffic location", () => {
-  it("reads a fresh Japan location with bearer auth and rejects stale or out-of-bounds readings", async () => {
+  it("reads the latest saved Japan location with bearer auth and rejects out-of-bounds readings", async () => {
     const fetchImpl = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
       expect((init?.headers as Record<string, string>).Authorization).toBe("Bearer test-token");
       return locationResponse();
@@ -36,9 +36,9 @@ describe("Vistink traffic location", () => {
     const saved = await getTrafficLocation(env, nowS, vi.fn(async () =>
       locationResponse(35.68, 139.76, new Date((nowS - 1801) * 1000).toISOString())) as typeof fetch);
     expect(saved).not.toBeNull();
-    const stale = await getTrafficLocation(env, nowS, vi.fn(async () =>
-      locationResponse(35.68, 139.76, new Date((nowS - 86401) * 1000).toISOString())) as typeof fetch);
-    expect(stale).toBeNull();
+    const older = await getTrafficLocation(env, nowS, vi.fn(async () =>
+      locationResponse(35.68, 139.76, new Date((nowS - 7 * 86400) * 1000).toISOString())) as typeof fetch);
+    expect(older).not.toBeNull();
     const outside = await getTrafficLocation(env, nowS, vi.fn(async () => locationResponse(48, 2)) as typeof fetch);
     expect(outside).toBeNull();
   });

@@ -71,7 +71,7 @@ export default defineConfig(({ mode }) => {
         TRAFFIC_REPLAY: bindings.text(process.env.TRAFFIC_REPLAY ?? "mixed"),
         TRAFFIC_LOCATION_MODE: bindings.text(trafficLocationMode),
         TRAFFIC_NEARBY_RADIUS_KM: bindings.text(process.env.TRAFFIC_NEARBY_RADIUS_KM ?? "30"),
-        TRAFFIC_LOCATION_MAX_AGE_S: bindings.text(process.env.TRAFFIC_LOCATION_MAX_AGE_S ?? "86400"),
+        TRAFFIC_LOCATION_MAX_AGE_S: bindings.text(process.env.TRAFFIC_LOCATION_MAX_AGE_S ?? "0"),
       },
     },
   };

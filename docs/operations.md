@@ -115,7 +115,7 @@ When comparing with a previous marketd/SQLite build, use an isolated copy of its
 
 Traffic is opt-in for live operation and uses an independent replay fixture by default on local replay Workers. The committed `config/traffic.json` contains five illustrative route names and one area with no verified coordinates. Set `TRAFFIC_REPLAY=mixed|clear|unavailable|changed` to select synthetic conditions independently of `MARKET_REPLAY`. Use the real local Worker, rather than the legacy reference server, for this feature. The local admin `check-config` and `status` report configuration and reservation metadata without revealing credentials.
 
-The default traffic profile is **Nearby** (現在地周辺). It reads Vistink's latest location through the existing authenticated `/v1/location` integration. The Worker ranks verified registered routes by distance to their directed corridor and constructs a bounded box around the coarsened current location for incidents. It does not track or save the location, and the exact coordinate is never sent to the traffic provider or the device. A missing or stale Vistink observation makes the nearby result unavailable without a TomTom call. The incident allowance and interval are shared across fixed and dynamic areas. The national expressway number filter is based on the [MLIT route number list](https://www.mlit.go.jp/road/sign/numbering/en/list/) and [Shuto C1 designation](https://www.shutoko.jp/driving/route/).
+The default traffic profile is **Nearby** (現在地周辺). It reads Vistink's latest location through the existing authenticated `/v1/location` integration. The Worker ranks verified registered routes by distance to their directed corridor and constructs a bounded box around the coarsened current location for incidents. It does not track or save the location, and the exact coordinate is never sent to the traffic provider or the device. A missing or invalid Vistink observation makes the nearby result unavailable without a TomTom call. The saved observation remains usable regardless of age unless an operator configures a positive maximum age. The incident allowance and interval are shared across fixed and dynamic areas. The national expressway number filter is based on the [MLIT route number list](https://www.mlit.go.jp/road/sign/numbering/en/list/) and [Shuto C1 designation](https://www.shutoko.jp/driving/route/).
 
 ### Live prerequisites
 
@@ -133,7 +133,7 @@ Use an independent source or operator survey to fill each verified route's origi
 | `TRAFFIC_PROFILE` | `kanto`; configured fallback/explicit fixed profile |
 | `TRAFFIC_LOCATION_MODE` | `nearby`; choose `fixed` for the original profile behavior |
 | `TRAFFIC_NEARBY_RADIUS_KM` | 30 km, bounded to 1–40, approximate box half-width and maximum route distance |
-| `TRAFFIC_LOCATION_MAX_AGE_S` | 86400 seconds; uses the most recently saved Vistink observation within 24 hours, matching weather location freshness |
+| `TRAFFIC_LOCATION_MAX_AGE_S` | 0; uses the most recently saved Vistink observation without an age limit. A positive value optionally sets a maximum age in seconds. |
 | `VISTINK_LOCATION_ORIGIN` / `VISTINK_LOCATION_READ_TOKEN` | Existing location origin and Workers read secret; needed by nearby mode |
 | `TRAFFIC_DISPLAY_MAX_AGE_S` | Unset; explicit positive approved lifetime, at most 86400 |
 | `TRAFFIC_ROUTE_INTERVAL_S` | 900 seconds or longer |

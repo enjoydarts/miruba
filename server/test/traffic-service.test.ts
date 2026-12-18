@@ -146,7 +146,7 @@ describe("traffic service with synthetic providers", () => {
     const fetcher = vi.fn(async (input: string | URL | Request) => {
       const url = new URL(String(input));
       if (url.hostname === "vistink.test") return httpResponse({ latitude: 35.621234,
-        longitude: 139.681234, label: null, observedAt: new Date(current * 1000).toISOString() });
+        longitude: 139.681234, label: null, observedAt: new Date((current - 7 * 86400) * 1000).toISOString() });
       expect(url.hostname).toBe("api.tomtom.com");
       expect(url.pathname).toBe("/maps/orbis/traffic/incidents/details");
       const bbox = url.searchParams.get("bbox")!.split(",").map(Number);
@@ -169,10 +169,10 @@ describe("traffic service with synthetic providers", () => {
       .toEqual([{ target_id: "authorized-area" }]);
   });
 
-  it("does not call TomTom for a stale or unavailable location", async () => {
+  it("does not call TomTom for a location past an explicitly configured maximum age", async () => {
     const nearby: Env = { ...live, TRAFFIC_PROFILE: "kanto", TRAFFIC_LOCATION_MODE: "nearby",
       TRAFFIC_ROUTING_MONTHLY_LIMIT: "0", VISTINK_LOCATION_ORIGIN: "https://vistink.test",
-      VISTINK_LOCATION_READ_TOKEN: "synthetic-token" };
+      VISTINK_LOCATION_READ_TOKEN: "synthetic-token", TRAFFIC_LOCATION_MAX_AGE_S: "86400" };
     const fetcher = vi.fn(async () => httpResponse({ latitude: 35.6, longitude: 139.7, label: null,
       observedAt: new Date((nowS - 86401) * 1000).toISOString() }));
     const result = await getIncidents(nearby, "device", nowS, undefined, { fetchImpl: fetcher as typeof fetch });
