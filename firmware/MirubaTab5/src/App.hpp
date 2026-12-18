@@ -552,9 +552,9 @@ class App {
   void clearTrafficState() {
     trafficVisibleRequested_ = false;
     trafficGeneration_ = favoriteRequestGeneration_.fetch_add(1) + 1;
-    traffic_ = tab5::TrafficSnapshot{};
-    trafficIncidents_ = tab5::TrafficIncidentSnapshot{};
-    trafficProfiles_ = tab5::TrafficProfiles{};
+    resetTrafficSnapshot(traffic_);
+    resetTrafficIncidents(trafficIncidents_);
+    resetTrafficProfiles(trafficProfiles_);
     trafficRouteExpiresAt_ = trafficIncidentExpiresAt_ = 0;
     trafficRouteNextFetchAt_ = trafficIncidentNextFetchAt_ = 0;
     trafficRouteExpired_ = trafficIncidentExpired_ = false;
@@ -562,6 +562,16 @@ class App {
     auto pending=favoriteWorkRequested_.load();
     if(pending==FavoriteWork::Traffic || pending==FavoriteWork::TrafficIncidents || pending==FavoriteWork::TrafficProfiles)
       favoriteWorkRequested_.compare_exchange_strong(pending,FavoriteWork::None);
+  }
+  static void resetTrafficSnapshot(tab5::TrafficSnapshot& value) {
+    // Construct in place to avoid a large temporary on the UI task stack.
+    new (&value) tab5::TrafficSnapshot{};
+  }
+  static void resetTrafficIncidents(tab5::TrafficIncidentSnapshot& value) {
+    new (&value) tab5::TrafficIncidentSnapshot{};
+  }
+  static void resetTrafficProfiles(tab5::TrafficProfiles& value) {
+    new (&value) tab5::TrafficProfiles{};
   }
   void expireTrafficRoutes(bool expired) {
     traffic_.valid = true; traffic_.status = tab5::TrafficStatus::Unavailable;
@@ -2139,11 +2149,12 @@ class App {
       if (c == '\n') {
         inputLine_[inputLength_] = 0;
         if (!inputOverflow_ && std::strcmp(inputLine_, "NETWORK_STATUS") == 0) {
-          Serial.printf("TAB5 NETWORK uptime_s=%lu reset=%u network_restart=%u reconnects=%u wifi=%s api=\"%s\" focus=%s fw=%s\n",
+          Serial.printf("TAB5 NETWORK uptime_s=%lu reset=%u network_restart=%u reconnects=%u wifi=%s api=\"%s\" focus=%s fw=%s loop_stack_min=%lu\n",
                         static_cast<unsigned long>(now / 1000u), unsigned(esp_reset_reason()),
                         unsigned(restartedForNetwork_), networkReconnects_.load(),
                         WiFi.status() == WL_CONNECTED ? "connected" : "offline", status_,
-                        name(selection_.current()), firmwareVersion);
+                        name(selection_.current()), firmwareVersion,
+                        static_cast<unsigned long>(uxTaskGetStackHighWaterMark(nullptr)));
           clearInput();
           continue;
         }
@@ -2931,9 +2942,9 @@ class App {
       message.trafficUnauthorized = false;
       message.trafficRetryAfter = 0;
       message.trafficGeneration = 0;
-      message.traffic = tab5::TrafficSnapshot{};
-      message.trafficIncidents = tab5::TrafficIncidentSnapshot{};
-      message.trafficProfiles = tab5::TrafficProfiles{};
+      resetTrafficSnapshot(message.traffic);
+      resetTrafficIncidents(message.trafficIncidents);
+      resetTrafficProfiles(message.trafficProfiles);
       if (generation != observedGeneration) {
         observedGeneration = generation;
         wifiIndex = 0;
@@ -3319,7 +3330,7 @@ class App {
       }
       if (y>=104 && y<160 && x>=488 && x<678 && trafficProfiles_.count>1) {
         trafficProfile_ = (trafficProfile_ + 1) % trafficProfiles_.count;
-        traffic_ = tab5::TrafficSnapshot{}; trafficIncidents_ = tab5::TrafficIncidentSnapshot{};
+        resetTrafficSnapshot(traffic_); resetTrafficIncidents(trafficIncidents_);
         trafficRouteExpiresAt_ = trafficIncidentExpiresAt_ = trafficRouteNextFetchAt_ = trafficIncidentNextFetchAt_ = 0;
         trafficRouteExpired_ = trafficIncidentExpired_ = false;
         requestTraffic(trafficIncidentsPage_); redraw(); return;
@@ -3793,9 +3804,9 @@ class App {
                 trafficIncidentExpiresAt_ : trafficRouteExpiresAt_;
             if (message->trafficRetryAfter) nextFetchDeadline = now + message->trafficRetryAfter * 1000u;
             if (message->trafficUnauthorized) {
-              traffic_ = tab5::TrafficSnapshot{};
-              trafficIncidents_ = tab5::TrafficIncidentSnapshot{};
-              trafficProfiles_ = tab5::TrafficProfiles{};
+              resetTrafficSnapshot(traffic_);
+              resetTrafficIncidents(trafficIncidents_);
+              resetTrafficProfiles(trafficProfiles_);
               trafficRouteExpiresAt_ = trafficIncidentExpiresAt_ = 0;
               trafficRouteNextFetchAt_ = trafficIncidentNextFetchAt_ = 0;
               trafficRouteExpired_ = trafficIncidentExpired_ = false;
