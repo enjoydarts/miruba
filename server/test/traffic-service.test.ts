@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Env } from "../src/env.ts";
 import { serve } from "../src/api.ts";
 import { reserveTrafficRequest, setTrafficCooldown, trafficBudgetStatus } from "../src/traffic-budget.ts";
-import { getTraffic, getIncidents, getTrafficProfiles, trafficConfigStatus } from "../src/traffic.ts";
+import { getTraffic, getIncidents, getNearbyTraffic, getTrafficProfiles, trafficConfigStatus } from "../src/traffic.ts";
 import type { TrafficConfig } from "../src/traffic-config.ts";
 
 const DB = (runtime as unknown as Env).DB;
@@ -98,6 +98,8 @@ describe("traffic service with synthetic providers", () => {
     const incidentFetch = vi.fn(async () => httpResponse({ incidents: [] }));
     const incident = await getIncidents(live, "device", nowS, "test", { config, fetchImpl: incidentFetch as typeof fetch });
     expect(incident.body).toMatchObject({ status: "ok", counts: { all: 0, matched: 0 }, items: [] });
+    expect(Object.keys(incident.body).sort()).toEqual(["area_id", "area_name", "attribution", "counts", "display_until",
+      "fetched_at", "items", "mode", "next_fetch_at", "profile_id", "source", "status", "truncated", "version"].sort());
     expect(incidentFetch).toHaveBeenCalledOnce();
   });
 
@@ -181,6 +183,22 @@ describe("traffic service with synthetic providers", () => {
       .toEqual([{ target_id: "authorized-area" }]);
   });
 
+  it("serves the query-free nearby dashboard through one location read and one shared incidents request", async () => {
+    const nearby: Env = { ...live, TRAFFIC_LOCATION_MODE: "fixed", TRAFFIC_ROUTING_MONTHLY_LIMIT: "0",
+      TRAFFIC_KEEP_LAST_DISPLAY: "true",
+      VISTINK_LOCATION_ORIGIN: "https://vistink.test", VISTINK_LOCATION_READ_TOKEN: "synthetic" };
+    const fetcher = vi.fn(async (input: string | URL | Request) => String(input).startsWith("https://vistink.test") ?
+      httpResponse({ latitude: 35.6, longitude: 139.7, label: null, observedAt: new Date(nowS * 1000).toISOString() }) :
+      httpResponse({ incidents: [{ properties: { id: "road-event", iconCategory: "jam", timeValidity: "present",
+        roadNumbers: ["E20", "E1"], lengthInMeters: 1000, delayInSeconds: 80 } }] }));
+    const result = await getNearbyTraffic(nearby, "device", nowS, { config, fetchImpl: fetcher as typeof fetch });
+    expect(result.body).toMatchObject({ profile_id: "nearby", status: "ok", roads: [
+      { road_number: "E1", total: 1 }, { road_number: "E20", total: 1 }], restriction_count: 0, display_until: null });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect((await DB.prepare("SELECT target_id FROM traffic_dispatch WHERE api='incidents'").all()).results)
+      .toEqual([{ target_id: "authorized-area" }]);
+  });
+
   it("does not call TomTom for a location past an explicitly configured maximum age", async () => {
     const nearby: Env = { ...live, TRAFFIC_PROFILE: "kanto", TRAFFIC_LOCATION_MODE: "nearby",
       TRAFFIC_ROUTING_MONTHLY_LIMIT: "0", VISTINK_LOCATION_ORIGIN: "https://vistink.test",
@@ -244,6 +262,13 @@ describe("traffic device HTTP contract", () => {
       expect(response.status).toBe(200);
       expect(response.headers.get("Cache-Control")).toBe("private, no-store, no-transform");
       expect(await response.json()).toMatchObject({ version: 1, mode: "replay", profile_id: "kanto" });
+      expect((await call("/v1/traffic/nearby", false)).status).toBe(401);
+      expect((await call("/v1/traffic/nearby?profile=kanto")).status).toBe(400);
+      const nearby = await call("/v1/traffic/nearby");
+      expect(nearby.status).toBe(200);
+      expect(await nearby.json()).toMatchObject({ profile_id: "nearby", roads: expect.arrayContaining([
+        expect.objectContaining({ road_number: "E6", road_closed: 1 })]), roads_truncated: false,
+        restriction_count: 3 });
       await DB.prepare("UPDATE devices SET revoked_s=? WHERE device_id=?").bind(nowS, id).run();
       expect((await call("/v1/traffic/incidents")).status).toBe(401);
       expect(upstream).not.toHaveBeenCalled();

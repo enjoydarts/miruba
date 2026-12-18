@@ -94,6 +94,18 @@ export interface TrafficIncidentSnapshot {
   truncated: boolean;
 }
 
+export interface TrafficNearbyRoad {
+  road_number: string; name: string | null; total: number; congestion: number; accident: number;
+  restrictions: number; road_closed: number; max_delay_s: number | null; max_affected_m: number | null;
+  item_mask: number;
+}
+
+export interface TrafficNearbySnapshot extends TrafficIncidentSnapshot {
+  roads: TrafficNearbyRoad[];
+  roads_truncated: boolean;
+  restriction_count: number | null;
+}
+
 export interface TrafficProfilesSnapshot {
   version: 1;
   mode: TrafficMode;

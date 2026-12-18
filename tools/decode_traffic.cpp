@@ -17,6 +17,10 @@ int main(int argc, char** argv) {
     tab5::TrafficIncidentSnapshot snapshot{};
     return tab5::decodeTrafficIncidents(body.data(), body.size(), snapshot) ? 0 : 1;
   }
+  if (kind == "nearby") {
+    tab5::TrafficIncidentSnapshot snapshot{};
+    return tab5::decodeNearbyTraffic(body.data(), body.size(), snapshot) ? 0 : 1;
+  }
   if (kind == "profiles") {
     tab5::TrafficProfiles profiles{};
     return tab5::decodeTrafficProfiles(body.data(), body.size(), profiles) ? 0 : 1;

@@ -212,7 +212,17 @@ def traffic_replay(port, token, decoder):
         format_checker=FormatChecker(),
     ).validate(json.loads(nearby))
     subprocess.run([decoder, "routes"], input=nearby, check=True)
-    print("Worker synthetic traffic profiles, routes, incidents, OpenAPI and Tab5 wire decoder: OK")
+    time.sleep(1.05)
+    dashboard = expect(port, "/v1/traffic/nearby", 200, token)
+    data = json.loads(dashboard)
+    assert len(dashboard) <= 32768 and data["profile_id"] == "nearby" and data["mode"] == "replay"
+    Draft202012Validator(
+        {"components": CONTRACT["components"], "$ref": "#/components/schemas/TrafficNearby"},
+        format_checker=FormatChecker(),
+    ).validate(data)
+    assert len(data["roads"]) <= 20 and len(data["items"]) <= 20
+    subprocess.run([decoder, "nearby"], input=dashboard, check=True)
+    print("Worker synthetic traffic dashboard, legacy traffic, OpenAPI and Tab5 wire decoder: OK")
 
 
 def max_live_board(env, state, folder, decoder, weather_decoder):

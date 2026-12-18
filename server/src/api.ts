@@ -4,7 +4,7 @@ import type { D1Database } from "./database.ts";
 import type { Env } from "./env.ts";
 import { getDetailedWeather, getWeather, getWeatherJmaOverview } from "./weather.ts";
 import { getJmaChart, replayJmaChart } from "./jma-weather.ts";
-import { getTraffic, getIncidents, getTrafficProfiles } from "./traffic.ts";
+import { getTraffic, getIncidents, getNearbyTraffic, getTrafficProfiles } from "./traffic.ts";
 
 const encoder = new TextEncoder();
 const limit = 32768;
@@ -100,16 +100,17 @@ export async function serve(request: Request, env: Env, ctx: ExecutionContext) {
   const weatherChartRoute = path === "/v1/weather/jma/chart";
   const trafficRoute = path === "/v1/traffic";
   const trafficIncidentsRoute = path === "/v1/traffic/incidents";
+  const trafficNearbyRoute = path === "/v1/traffic/nearby";
   const trafficProfilesRoute = path === "/v1/traffic/profiles";
   const trafficDataRoute = trafficRoute || trafficIncidentsRoute;
   const favoriteMatch = /^\/v1\/favorites\/([^/]+)$/.exec(path);
   if (path !== "/healthz" && path !== "/readyz" && path !== "/v1/board" &&
       !searchRoute && !listRoute && !summaryRoute && !weatherRoute && !weatherDetailedRoute && !weatherJmaRoute && !weatherChartRoute &&
-      !trafficDataRoute && !trafficProfilesRoute && !favoriteMatch) {
+      !trafficDataRoute && !trafficNearbyRoute && !trafficProfilesRoute && !favoriteMatch) {
     return failure(404, "not_found");
   }
   const allowedMethod = path === "/v1/board" || searchRoute || listRoute || summaryRoute || weatherRoute || weatherDetailedRoute || weatherJmaRoute || weatherChartRoute ||
-    trafficDataRoute || trafficProfilesRoute ? "GET" : null;
+    trafficDataRoute || trafficNearbyRoute || trafficProfilesRoute ? "GET" : null;
   if (allowedMethod && request.method !== allowedMethod && !(favoriteMatch && !summaryRoute && ["PUT", "DELETE"].includes(request.method))) {
     return failure(405, "method_not_allowed", { Allow: allowedMethod });
   }
@@ -126,7 +127,7 @@ export async function serve(request: Request, env: Env, ctx: ExecutionContext) {
       (request.headers.get("Content-Length") !== null && request.headers.get("Content-Length") !== "0") ||
       (["/healthz", "/readyz", "/v1/board"].includes(path) && request.url.includes("?")) ||
       (!searchRoute && !trafficDataRoute && queryKeys.length > 0) || invalidTrafficQuery ||
-      (trafficProfilesRoute && url.href.includes("?")) ||
+      ((trafficProfilesRoute || trafficNearbyRoute) && url.href.includes("?")) ||
       (searchRoute && (queryKeys.length !== 1 || queryKeys[0] !== "q" || !url.searchParams.get("q")))) {
     return failure(400, "bad_request");
   }
@@ -170,10 +171,10 @@ export async function serve(request: Request, env: Env, ctx: ExecutionContext) {
     const nowS = Math.floor(now / 1000);
     if (!deviceId) return failure(500, "internal");
 
-    if (trafficDataRoute || trafficProfilesRoute) {
+    if (trafficDataRoute || trafficNearbyRoute || trafficProfilesRoute) {
       const result = trafficRoute ? await getTraffic(env, deviceId, nowS, trafficProfile ?? undefined) :
         trafficIncidentsRoute ? await getIncidents(env, deviceId, nowS, trafficProfile ?? undefined) :
-          await getTrafficProfiles(env, deviceId);
+        trafficNearbyRoute ? await getNearbyTraffic(env, deviceId, nowS) : await getTrafficProfiles(env, deviceId);
       return json(result.body, result.status,
         result.retryAfter === undefined ? {} : { "Retry-After": String(result.retryAfter) });
     }

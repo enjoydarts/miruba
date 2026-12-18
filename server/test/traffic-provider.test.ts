@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  displayExpiry, fetchIncidents, fetchRoute, normalizeIncidents, normalizeRoute,
+  displayExpiry, fetchIncidents, fetchRoute, normalizeIncidents, normalizeNearbyIncidents, normalizeRoute,
   type TrafficSettings,
 } from "../src/traffic-provider.ts";
 import type { TrafficAreaConfig, TrafficRouteConfig } from "../src/traffic-types.ts";
@@ -106,6 +106,29 @@ describe("traffic provider route normalization", () => {
 });
 
 describe("traffic incident normalization", () => {
+  it("aggregates all roads from the full result before the 20 item display cap", () => {
+    const highways = Array.from({ length: 24 }, (_, i) => `E${i + 1}`);
+    const events = highways.map((road, i) => incident(`event-${i}`, i === 0 ? "roadClosed" : "jam",
+      [road, ...(i === 0 ? ["E2"] : [])], { delayInSeconds: i * 10, lengthInMeters: 100 + i }));
+    const data = normalizeNearbyIncidents({ incidents: events }, highways, nowS)!;
+    expect(data.items).toHaveLength(20);
+    expect(data.truncated).toBe(true);
+    expect(data.roads).toHaveLength(20);
+    expect(data.roadsTruncated).toBe(true);
+    expect(data.roads.find(road => road.road_number === "E2")).toMatchObject({ total: 2, congestion: 1, road_closed: 1 });
+    expect(data.restrictionCount).toBe(1);
+    expect(data.roads.find(road => road.road_number === "E24")).toMatchObject({ total: 1, max_delay_s: 230, max_affected_m: 123 });
+    const e2 = data.roads.find(road => road.road_number === "E2")!;
+    const e2Bit = data.displayItems.findIndex((_, index) => e2.item_mask & (1 << index));
+    expect(data.displayItems[e2Bit]?.id).toBe("event-0");
+    expect(data.displayItems[e2Bit]?.road_number).toBe("E1");
+    for (const road of data.roads) expect(road.item_mask).toBeLessThanOrEqual(2 ** data.displayItems.length - 1);
+  });
+
+  it("returns no inferred road rows for an empty provider result", () => {
+    expect(normalizeNearbyIncidents({ incidents: [] }, ["E1"], nowS)).toMatchObject({ roads: [], roadsTruncated: false, restrictionCount: 0 });
+  });
+
   it("deduplicates ids, filters future incidents, marks unknown categories, and matches motorways", () => {
     const data = normalizeIncidents({ incidents: [
       incident("a", "accident", ["E1"]),

@@ -20,6 +20,18 @@ int main() {
   assert(decodedIncidents.count == 1 && decodedIncidents.items[0].category == tab5::TrafficIncidentCategory::RoadClosed);
   assert(decodedIncidents.items[0].hasLength && decodedIncidents.items[0].lengthM == 0);
   assert(!decodedIncidents.items[0].hasDelay && decodedIncidents.hasCounts && decodedIncidents.all == 4);
+  const char nearby[] = R"({"version":1,"source":"tomtom","mode":"live","profile_id":"nearby","status":"ok","fetched_at":"2026-12-18T06:30:00Z","display_until":null,"next_fetch_at":"2026-12-18T07:00:00Z","attribution":"TomTom","area_id":"nearby","area_name":"現在地周辺","counts":{"all":4,"matched":2,"congestion":1,"accident":0,"road_closed":1},"items":[{"id":"incident-1","category":"road_closed","road_number":"E1","from":"東京IC","to":null,"direction":null,"length_m":0,"delay_s":null,"last_report_at":null}],"truncated":true,"roads":[{"road_number":"E1","name":"東名高速","total":2,"congestion":1,"accident":0,"restrictions":1,"road_closed":1,"max_delay_s":120,"max_affected_m":500,"item_mask":1},{"road_number":"E6","name":null,"total":1,"congestion":0,"accident":0,"restrictions":1,"road_closed":1,"max_delay_s":null,"max_affected_m":0,"item_mask":1}],"roads_truncated":false,"restriction_count":1})";
+  assert(tab5::decodeNearbyTraffic(nearby, sizeof(nearby) - 1, decodedIncidents));
+  assert(decodedIncidents.common.valid && !decodedIncidents.common.displayUntil[0]);
+  assert(decodedIncidents.roadCount == 2 && decodedIncidents.roads[0].maxDelayS == 120);
+  assert(decodedIncidents.roads[1].itemMask == 1);
+  assert(std::strcmp(decodedIncidents.roads[0].name, "東名高速") == 0 && !decodedIncidents.roads[1].hasMaxDelay);
+  assert(decodedIncidents.hasRestrictionCount && decodedIncidents.restrictionCount == 1);
+  assert(!tab5::decodeTrafficIncidents(nearby, sizeof(nearby) - 1, decodedIncidents));
+  assert(decodedIncidents.roadCount == 2);
+  const char emptyNearby[] = R"({"version":1,"source":"tomtom","mode":"live","profile_id":"nearby","status":"ok","fetched_at":"2026-12-18T06:30:00Z","display_until":null,"next_fetch_at":"2026-12-18T07:00:00Z","attribution":"TomTom","area_id":"nearby","area_name":"現在地周辺","counts":{"all":4,"matched":0,"congestion":0,"accident":0,"road_closed":0},"items":[],"truncated":false,"roads":[],"roads_truncated":false,"restriction_count":0})";
+  assert(tab5::decodeNearbyTraffic(emptyNearby, sizeof(emptyNearby) - 1, decodedIncidents));
+  assert(decodedIncidents.common.valid && decodedIncidents.roadCount == 0 && decodedIncidents.hasRestrictionCount);
   auto invalid = snapshot;
   const char tooMany[] = R"({"version":1,"source":"tomtom","mode":"replay","profile_id":"x","status":"ok","fetched_at":null,"display_until":null,"next_fetch_at":null,"attribution":null,"routes":[{},{},{},{},{},{},{}]})";
   assert(!tab5::decodeTraffic(tooMany, sizeof(tooMany) - 1, invalid));

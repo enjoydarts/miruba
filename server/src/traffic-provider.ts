@@ -1,6 +1,6 @@
 import type { TrafficAreaConfig, TrafficProfile, TrafficRouteConfig, TrafficRouteItem,
   TrafficRouteSnapshot, TrafficIncidentSnapshot, TrafficIncidentItem,
-  IncidentCategory } from "./traffic-types.ts";
+  TrafficNearbyRoad, IncidentCategory } from "./traffic-types.ts";
 import scenes from "../../fixtures/traffic/scenes.json" with { type: "json" };
 
 export type TrafficSettings = { apiKey: string; maxAgeS: number; attribution: string; retainLastDisplay?: boolean };
@@ -11,6 +11,8 @@ export type ProviderResult<T> =
 export type IncidentData = Pick<TrafficIncidentSnapshot, "items" | "truncated"> & {
   counts: NonNullable<TrafficIncidentSnapshot["counts"]>;
 };
+export type NearbyIncidentData = IncidentData & { displayItems: TrafficIncidentItem[]; roads: TrafficNearbyRoad[];
+  roadsTruncated: boolean; restrictionCount: number };
 
 type Point = [number, number];
 type RecordValue = Record<string, unknown>;
@@ -324,11 +326,48 @@ function sortedIncidents(items: TrafficIncidentItem[]): TrafficIncidentItem[] {
     (b.length_m ?? -1) - (a.length_m ?? -1) || a.id.localeCompare(b.id));
 }
 
-export function normalizeIncidents(value: unknown, allowedRoads: readonly string[], nowS: number): IncidentData | null {
+const commonRoadNames: Record<string, string> = {
+  E2:"山陽自動車道",E2A:"中国自動車道",E3:"九州自動車道",
+  E4:"東北自動車道",E5:"道央自動車道",E6:"常磐自動車道",E8:"北陸自動車道",
+  E17:"関越自動車道",E20:"中央自動車道",
+  C1:"首都高速都心環状線",C2:"首都高速中央環状線",C3:"東京外環自動車道",C4:"首都圏中央連絡自動車道",
+};
+
+export function summarizeNearbyRoads(items: readonly TrafficIncidentItem[], displayItems: readonly TrafficIncidentItem[] = items):
+  Pick<NearbyIncidentData, "roads" | "roadsTruncated" | "restrictionCount"> {
+  const roadEvents = new Map<string, Map<string, TrafficIncidentItem>>();
+  for (const item of items) {
+    if (!item.road_number) continue;
+    if (!roadEvents.has(item.road_number)) roadEvents.set(item.road_number, new Map());
+    roadEvents.get(item.road_number)!.set(item.id, item);
+  }
+  const allRoads = [...roadEvents].map(([road_number, events]) => {
+    const rows = [...events.values()];
+    return { road_number, name: commonRoadNames[road_number] ?? null, total: rows.length,
+      congestion: rows.filter(item => item.category === "congestion").length,
+      accident: rows.filter(item => item.category === "accident").length,
+      restrictions: rows.filter(item => ["roadworks", "lane_closed", "road_closed"].includes(item.category)).length,
+      road_closed: rows.filter(item => item.category === "road_closed").length,
+      max_delay_s: rows.reduce<number | null>((max, item) => item.delay_s === null ? max : Math.max(max ?? 0, item.delay_s), null),
+      max_affected_m: rows.reduce<number | null>((max, item) => item.length_m === null ? max : Math.max(max ?? 0, item.length_m), null) };
+  }).sort((a, b) => b.road_closed - a.road_closed || b.accident - a.accident || b.total - a.total ||
+    a.road_number.localeCompare(b.road_number));
+  const roads = allRoads.slice(0, 20).map(road => {
+    const members = roadEvents.get(road.road_number)!;
+    const item_mask = displayItems.reduce((mask, item, index) => members.has(item.id) ? mask | (1 << index) : mask, 0);
+    return { ...road, item_mask };
+  });
+  const restrictionCount = new Map(items.filter(item => ["roadworks", "lane_closed", "road_closed"].includes(item.category))
+    .map(item => [item.id, item])).size;
+  return { roads, roadsTruncated: allRoads.length > 20, restrictionCount };
+}
+
+export function normalizeNearbyIncidents(value: unknown, allowedRoads: readonly string[], nowS: number): NearbyIncidentData | null {
   const raw = record(value)?.incidents;
   if (!Array.isArray(raw) || raw.length > 4096) return null;
   const all = new Set<string>();
   const matched = new Map<string, TrafficIncidentItem>();
+  const roadItems: TrafficIncidentItem[] = [];
   const roads = new Set(allowedRoads.map(normalizeRoadNumber).filter(Boolean));
   for (const feature of raw) {
     const properties = record(record(feature)?.properties);
@@ -341,18 +380,50 @@ export function normalizeIncidents(value: unknown, allowedRoads: readonly string
     if ((start && Date.parse(start) / 1000 > nowS) || (end && Date.parse(end) / 1000 <= nowS)) continue;
     all.add(id);
     if (properties.roadNumbers !== undefined && properties.roadNumbers !== null && !Array.isArray(properties.roadNumbers)) return null;
-    const road = Array.isArray(properties.roadNumbers) ?
-      properties.roadNumbers.map(normalizeRoadNumber).find(number => roads.has(number)) : undefined;
-    if (!road || matched.has(id)) continue;
+    const matchedRoads = Array.isArray(properties.roadNumbers) ?
+      [...new Set(properties.roadNumbers.map(normalizeRoadNumber).filter((number): number is string => !!number && roads.has(number)))] : [];
+    if (!matchedRoads.length) continue;
     const category = typeof properties.iconCategory === "string" ?
       incidentCategories[properties.iconCategory] ?? "unknown" : "unknown";
-    matched.set(id, { id, category, road_number: road, from: boundedText(properties.from, 96),
+    const item: TrafficIncidentItem = { id, category, road_number: matchedRoads[0]!, from: boundedText(properties.from, 96),
       to: boundedText(properties.to, 96), direction: null, length_m: uint(properties.lengthInMeters),
       delay_s: category === "road_closed" ? null : uint(properties.delayInSeconds),
-      last_report_at: timestamp(properties.lastReportTime) });
+      last_report_at: timestamp(properties.lastReportTime) };
+    if (!matched.has(id)) matched.set(id, item);
+    const canonical = matched.get(id)!;
+    roadItems.push(...matchedRoads.map(road => ({ ...canonical, road_number: road })));
   }
-  const items = sortedIncidents([...matched.values()]);
-  return { counts: incidentCounts(items, all.size), items: items.slice(0, 20), truncated: items.length > 20 };
+  const allMatched = [...matched.values()];
+  const sortedUnique = sortedIncidents(allMatched);
+  const preliminary = summarizeNearbyRoads(roadItems);
+  const roadMembership = new Map<string, Map<string, TrafficIncidentItem>>();
+  for (const item of roadItems) {
+    if (!item.road_number) continue;
+    if (!roadMembership.has(item.road_number)) roadMembership.set(item.road_number, new Map());
+    roadMembership.get(item.road_number)!.set(item.id, matched.get(item.id)!);
+  }
+  const selected = new Map<string, TrafficIncidentItem>();
+  // Give every displayed highway one representative before filling the remainder with the global severity order.
+  for (const road of preliminary.roads) {
+    const representative = sortedIncidents([...(roadMembership.get(road.road_number)?.values() ?? [])])[0];
+    if (representative) selected.set(representative.id, representative);
+  }
+  for (const item of sortedUnique) {
+    if (selected.size >= 20) break;
+    selected.set(item.id, item);
+  }
+  const displayItems = sortedIncidents([...selected.values()]);
+  const summary = summarizeNearbyRoads(roadItems, displayItems);
+  return { counts: incidentCounts(sortedUnique, all.size), items: sortedUnique.slice(0, 20),
+    truncated: sortedUnique.length > 20, displayItems, ...summary };
+}
+
+export function normalizeIncidents(value: unknown, allowedRoads: readonly string[], nowS: number): IncidentData | null {
+  const normalized = normalizeNearbyIncidents(value, allowedRoads, nowS);
+  if (!normalized) return null;
+  const { roads: _roads, roadsTruncated: _roadsTruncated, restrictionCount: _restrictionCount,
+    displayItems: _displayItems, ...legacy } = normalized;
+  return legacy;
 }
 
 export async function fetchIncidents(area: TrafficAreaConfig, allowedRoads: readonly string[], settings: TrafficSettings,
@@ -367,4 +438,16 @@ export async function fetchIncidents(area: TrafficAreaConfig, allowedRoads: read
       "Accept-Language": "ja-JP",
       "Attributes": "incidents(properties(id,iconCategory,startTime,endTime,from,to,lengthInMeters,delayInSeconds,roadNumbers,timeValidity,lastReportTime))" },
   }, settings, nowS, body => normalizeIncidents(body, allowedRoads, nowS), fetchImpl, maxIncidentBodyBytes);
+}
+
+export async function fetchNearbyIncidents(area: TrafficAreaConfig, allowedRoads: readonly string[], settings: TrafficSettings,
+  nowS: number, fetchImpl: typeof fetch = fetch): Promise<ProviderResult<NearbyIncidentData>> {
+  if (!area.verified || !area.bbox || !allowedRoads.length) return { kind: "unavailable" };
+  const url = new URL("https://api.tomtom.com/maps/orbis/traffic/incidents/details");
+  url.searchParams.set("apiVersion", "2"); url.searchParams.set("bbox", area.bbox.join(","));
+  url.searchParams.set("timeValidity", "present");
+  return fetchProvider(url.href, { method: "GET", headers: { "TomTom-Api-Key": settings.apiKey,
+    "Accept": "application/json", "Accept-Language": "ja-JP",
+    "Attributes": "incidents(properties(id,iconCategory,startTime,endTime,from,to,lengthInMeters,delayInSeconds,roadNumbers,timeValidity,lastReportTime))" },
+  }, settings, nowS, body => normalizeNearbyIncidents(body, allowedRoads, nowS), fetchImpl, maxIncidentBodyBytes);
 }

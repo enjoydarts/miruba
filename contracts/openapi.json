@@ -859,6 +859,77 @@
           }
         }
       }
+    },
+    "/v1/traffic/nearby": {
+      "get": {
+        "operationId": "getTrafficNearby",
+        "summary": "Read current nearby highway incidents grouped by road",
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Nearby incident snapshot, including empty results",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrafficNearby"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Device is not authorized for traffic",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Request or traffic interval limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 86400
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2319,6 +2390,219 @@
           "mode",
           "default_profile_id",
           "profiles"
+        ],
+        "additionalProperties": false
+      },
+      "TrafficNearby": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "const": 1
+          },
+          "source": {
+            "const": "tomtom"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "live",
+              "replay"
+            ]
+          },
+          "profile_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "partial",
+              "unavailable",
+              "disabled"
+            ]
+          },
+          "fetched_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+          },
+          "display_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+          },
+          "next_fetch_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+          },
+          "attribution": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 256,
+            "minLength": 1
+          },
+          "area_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 32,
+            "minLength": 1
+          },
+          "area_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 96,
+            "minLength": 1
+          },
+          "counts": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TrafficIncidentCounts"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "items": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "$ref": "#/components/schemas/TrafficIncident"
+            }
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "roads": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "$ref": "#/components/schemas/TrafficNearbyRoad"
+            }
+          },
+          "roads_truncated": {
+            "type": "boolean"
+          },
+          "restriction_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 2147483647
+          }
+        },
+        "required": [
+          "version",
+          "source",
+          "mode",
+          "profile_id",
+          "status",
+          "fetched_at",
+          "display_until",
+          "next_fetch_at",
+          "attribution",
+          "area_id",
+          "area_name",
+          "counts",
+          "items",
+          "truncated",
+          "roads",
+          "roads_truncated",
+          "restriction_count"
+        ],
+        "additionalProperties": false
+      },
+      "TrafficNearbyRoad": {
+        "type": "object",
+        "properties": {
+          "road_number": {
+            "type": "string",
+            "pattern": "^(?:E\\d{1,2}[A-Z]?|C\\d{1,2}|CA)$"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 64,
+            "minLength": 1
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "congestion": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "accident": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "restrictions": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "road_closed": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "max_delay_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "max_affected_m": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "item_mask": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1048575
+          }
+        },
+        "required": [
+          "road_number",
+          "name",
+          "total",
+          "congestion",
+          "accident",
+          "restrictions",
+          "road_closed",
+          "max_delay_s",
+          "max_affected_m",
+          "item_mask"
         ],
         "additionalProperties": false
       }

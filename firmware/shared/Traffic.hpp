@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Board.hpp"
+#include <memory>
+#include <new>
 
 namespace tab5 {
 enum class TrafficStatus : uint8_t { Ok, Partial, Unavailable, Disabled };
@@ -37,6 +39,13 @@ struct TrafficIncident {
   int32_t lengthM = 0, delayS = 0;
   bool hasLength = false, hasDelay = false;
 };
+struct TrafficRoadSummary {
+  char roadNumber[17]{}, name[97]{};
+  uint32_t total = 0, congestion = 0, accident = 0, restrictions = 0, roadClosed = 0;
+  uint32_t itemMask = 0;
+  int32_t maxDelayS = 0, maxAffectedM = 0;
+  bool hasMaxDelay = false, hasMaxAffected = false;
+};
 struct TrafficIncidentSnapshot {
   TrafficSnapshot common{};
   char areaId[33]{}, areaName[97]{};
@@ -44,6 +53,10 @@ struct TrafficIncidentSnapshot {
   uint32_t all = 0, matched = 0, congestion = 0, accident = 0, roadClosed = 0;
   TrafficIncident items[20]{};
   uint8_t count = 0;
+  TrafficRoadSummary roads[20]{};
+  uint8_t roadCount = 0;
+  bool roadsTruncated = false, hasRestrictionCount = false;
+  uint32_t restrictionCount = 0;
 };
 namespace traffic_detail {
 inline bool copyText(const detail::Json* value, char* output, size_t size, bool nullable = false) {
@@ -59,6 +72,12 @@ inline bool optionalInt(const detail::Json* value, int32_t& out, bool& present) 
   if (value->type == detail::Json::Null) { out = 0; present = false; return true; }
   if (value->type != detail::Json::Number || value->number < 0 || value->number > INT32_MAX) return false;
   out = static_cast<int32_t>(value->number); present = true; return true;
+}
+inline bool unsignedCount(const detail::Json* value, uint32_t& out) {
+  int32_t number = 0; bool present = false;
+  if (!optionalInt(value, number, present) || !present) return false;
+  out = static_cast<uint32_t>(number);
+  return true;
 }
 inline bool mode(const detail::Json& root, TrafficMode& out) {
   const char* value = nullptr;
@@ -165,22 +184,24 @@ inline bool decodeTrafficProfiles(const char* data,size_t size,TrafficProfiles& 
   if(!found) return false;
   parsed.valid=true; result=parsed; return true;
 }
-inline bool decodeTrafficIncidents(const char* data,size_t size,TrafficIncidentSnapshot& result) {
+inline bool decodeTrafficIncidents(const char* data,size_t size,TrafficIncidentSnapshot& result, bool nearby = false) {
   detail::Json root; detail::Parser parser(data,size);
   if(!parser.parse(root)||root.type!=detail::Json::Object) return false;
-  TrafficIncidentSnapshot parsed;
-  if(!detail::exactKeys(root,{"version","source","mode","profile_id","status","fetched_at","display_until","next_fetch_at","attribution","area_id","area_name","counts","items","truncated"})) return false;
+  if (nearby) {
+    if (!detail::exactKeys(root,{"version","source","mode","profile_id","status","fetched_at","display_until","next_fetch_at","attribution","area_id","area_name","counts","items","truncated","roads","roads_truncated","restriction_count"})) return false;
+  } else if(!detail::exactKeys(root,{"version","source","mode","profile_id","status","fetched_at","display_until","next_fetch_at","attribution","area_id","area_name","counts","items","truncated"})) return false;
+  // A complete snapshot can exceed the local task's stack budget. Keep the
+  // temporary off the stack and only publish it after the whole reply validates.
+  std::unique_ptr<TrafficIncidentSnapshot> storage(new (std::nothrow) TrafficIncidentSnapshot{});
+  if (!storage) return false;
+  auto& parsed = *storage;
   if(!traffic_detail::common(root,parsed.common) ||
      !traffic_detail::copyText(root.get("area_id"),parsed.areaId,sizeof(parsed.areaId),true) ||
      !traffic_detail::copyText(root.get("area_name"),parsed.areaName,sizeof(parsed.areaName),true)) return false;
   const auto* counts=root.get("counts");
   if(!counts) return false;
   if(counts->type==detail::Json::Object) {
-    auto readCount=[&](const char* key,uint32_t& out) {
-      int32_t value=0; bool present=false;
-      if(!traffic_detail::optionalInt(counts->get(key),value,present)||!present) return false;
-      out=static_cast<uint32_t>(value); return true;
-    };
+    auto readCount=[&](const char* key,uint32_t& out) { return traffic_detail::unsignedCount(counts->get(key),out); };
     if(!readCount("all",parsed.all)||!readCount("matched",parsed.matched)||
        !readCount("congestion",parsed.congestion)||!readCount("accident",parsed.accident)||
        !readCount("road_closed",parsed.roadClosed)) return false;
@@ -214,6 +235,45 @@ inline bool decodeTrafficIncidents(const char* data,size_t size,TrafficIncidentS
     else if(!std::strcmp(category,"unknown")) row.category=TrafficIncidentCategory::Unknown;
     else return false;
   }
+  if (nearby) {
+    const auto* roads = root.get("roads");
+    const auto* roadsTruncated = root.get("roads_truncated");
+    int32_t restrictions = 0;
+    if (!roads || roads->type != detail::Json::Array || roads->array.size() > 20 ||
+        !roadsTruncated || roadsTruncated->type != detail::Json::Bool ||
+        !traffic_detail::optionalInt(root.get("restriction_count"), restrictions, parsed.hasRestrictionCount)) return false;
+    parsed.restrictionCount = static_cast<uint32_t>(restrictions);
+    parsed.roadsTruncated = roadsTruncated->boolean;
+    for (const auto& item : roads->array) {
+      if (!detail::exactKeys(item,{"road_number","name","total","congestion","accident","restrictions","road_closed","max_delay_s","max_affected_m","item_mask"})) return false;
+      auto& row = parsed.roads[parsed.roadCount];
+      if (!traffic_detail::copyText(item.get("road_number"),row.roadNumber,sizeof(row.roadNumber)) || !row.roadNumber[0] ||
+          !traffic_detail::copyText(item.get("name"),row.name,sizeof(row.name),true) ||
+          !traffic_detail::unsignedCount(item.get("total"),row.total) || !row.total ||
+          !traffic_detail::unsignedCount(item.get("congestion"),row.congestion) ||
+          !traffic_detail::unsignedCount(item.get("accident"),row.accident) ||
+          !traffic_detail::unsignedCount(item.get("restrictions"),row.restrictions) ||
+          !traffic_detail::unsignedCount(item.get("road_closed"),row.roadClosed) ||
+          !traffic_detail::unsignedCount(item.get("item_mask"),row.itemMask) || !row.itemMask ||
+          (row.itemMask & ~((uint32_t{1} << parsed.count) - 1u)) != 0 ||
+          !traffic_detail::optionalInt(item.get("max_delay_s"),row.maxDelayS,row.hasMaxDelay) ||
+          !traffic_detail::optionalInt(item.get("max_affected_m"),row.maxAffectedM,row.hasMaxAffected) ||
+          row.congestion > row.total || row.accident > row.total || row.restrictions > row.total || row.roadClosed > row.restrictions) return false;
+      for (uint8_t i = 0; i < parsed.roadCount; ++i)
+        if (!std::strcmp(parsed.roads[i].roadNumber,row.roadNumber)) return false;
+      ++parsed.roadCount;
+    }
+    const bool success = parsed.common.status == TrafficStatus::Ok || parsed.common.status == TrafficStatus::Partial;
+    if (success) {
+      if (!parsed.hasCounts || !parsed.hasRestrictionCount || !parsed.common.fetchedAt[0] ||
+          !parsed.common.nextFetchAt[0] || parsed.matched > parsed.all || parsed.restrictionCount > parsed.matched ||
+          parsed.roadClosed > parsed.restrictionCount || parsed.count > parsed.matched ||
+          (parsed.common.mode == TrafficMode::Replay && !parsed.common.displayUntil[0])) return false;
+    } else if (parsed.hasCounts || parsed.hasRestrictionCount || parsed.count || parsed.roadCount || parsed.roadsTruncated) return false;
+  }
   parsed.common.valid=true; result=parsed; return true;
+}
+inline bool decodeNearbyTraffic(const char* data,size_t size,TrafficIncidentSnapshot& result) {
+  return decodeTrafficIncidents(data,size,result,true);
 }
 }

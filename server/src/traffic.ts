@@ -2,10 +2,11 @@ import type { Env } from "./env.ts";
 import { loadTrafficConfig, selectTrafficProfile, type TrafficConfig } from "./traffic-config.ts";
 import { reserveTrafficRequest, setTrafficCooldown, pruneTrafficMetadata, type TrafficApi,
   type Reservation } from "./traffic-budget.ts";
-import { fetchRoute, fetchIncidents, isoTraffic, replayRoutes, replayIncidents, routeItem,
-  trafficReplayNames, type TrafficSettings, type ProviderResult } from "./traffic-provider.ts";
+import { fetchRoute, fetchIncidents, fetchNearbyIncidents, isoTraffic, replayRoutes, replayIncidents, routeItem,
+  summarizeNearbyRoads, trafficReplayNames, type TrafficSettings, type ProviderResult } from "./traffic-provider.ts";
 import type { TrafficProfile, TrafficRouteItem, TrafficRouteSnapshot, TrafficIncidentSnapshot,
-  TrafficProfilesSnapshot } from "./traffic-types.ts";
+  TrafficNearbySnapshot, TrafficProfilesSnapshot } from "./traffic-types.ts";
+import type { NearbyIncidentData } from "./traffic-provider.ts";
 import { getTrafficLocation, nearbyRoutes, nearbyTrafficArea, nearbyRoadNumbers } from "./traffic-location.ts";
 
 type TrafficEnv = Omit<Env, "DB">;
@@ -277,24 +278,31 @@ export async function getTraffic(env: Env, deviceId: string, nowS: number, profi
     fetchedS, expiryS, good.length ? settings.attribution : null) };
 }
 
-export async function getIncidents(env: Env, deviceId: string, nowS: number, profileId?: string,
-  deps: TrafficDependencies = {}): Promise<TrafficResult<TrafficIncidentSnapshot>> {
+async function getIncidentsInternal(env: Env, deviceId: string, nowS: number, profileId: string | undefined,
+  deps: TrafficDependencies, nearbyDashboard: boolean): Promise<TrafficResult<TrafficIncidentSnapshot | TrafficNearbySnapshot>> {
   if (denied(env, deviceId)) return error(403, "unauthorized");
   const config = configFor(deps);
-  const selectedProfile = profileFrom(config, env, profileId);
+  const selectedProfile = nearbyDashboard ? profileFrom(config, { ...env, TRAFFIC_LOCATION_MODE: "nearby" }, "nearby") : profileFrom(config, env, profileId);
   if (!selectedProfile) return error(404, "not_found");
   let profile: TrafficProfile = selectedProfile;
-  const policy = evaluatePolicy(env, config);
-  if (env.MARKET_MODE !== "live")
-    return policy.valid ? { status: 200, body: replayIncidents(profile, env.TRAFFIC_REPLAY, nowS) } : error(503, "not_ready");
-  const disabled = () => ({ status: 200, body: incidentEnvelope(profile, "disabled", null) });
+  const policy = evaluatePolicy(nearbyDashboard ? { ...env, TRAFFIC_LOCATION_MODE: "nearby" } : env, config);
+  if (env.MARKET_MODE !== "live") {
+    if (!policy.valid) return error(503, "not_ready");
+    const replay = replayIncidents(profile, env.TRAFFIC_REPLAY, nowS);
+    const summary = summarizeNearbyRoads(replay.items);
+    return { status: 200, body: nearbyDashboard ? { ...replay, roads: summary.roads,
+      roads_truncated: summary.roadsTruncated, restriction_count: replay.counts === null ? null : summary.restrictionCount } : replay };
+  }
+  const dashboardEnvelope = (base: TrafficIncidentSnapshot): TrafficIncidentSnapshot | TrafficNearbySnapshot => nearbyDashboard ?
+    { ...base, roads: [], roads_truncated: false, restriction_count: null } : base;
+  const disabled = () => ({ status: 200, body: dashboardEnvelope(incidentEnvelope(profile, "disabled", null)) });
   if (!policy.enabled || !policy.valid || !policy.incidentsEnabled || !policy.incidentLimit) return disabled();
   let allowedRoads: readonly string[] = profile.routes.map(route => route.road_number);
   if (profile.id === "nearby") {
     if (!policy.incidentsReady) return disabled();
     const location = await getTrafficLocation(env, nowS, deps.fetchImpl);
     const area = location ? nearbyTrafficArea(location, policy.radiusKm) : null;
-    if (!area) return { status: 200, body: incidentEnvelope(profile, "unavailable", nowS + policy.incidentInterval) };
+    if (!area) return { status: 200, body: dashboardEnvelope(incidentEnvelope(profile, "unavailable", nowS + policy.incidentInterval)) };
     profile = { ...profile, area };
     allowedRoads = nearbyRoadNumbers;
   } else if (!profile.area?.verified || !profile.routes.length || !profile.routes.every(route => route.verified)) return disabled();
@@ -306,20 +314,40 @@ export async function getIncidents(env: Env, deviceId: string, nowS: number, pro
     if (reservation.kind === "cooldown" && reservation.nextS === null) return disabled();
     if (reservation.kind === "duplicate" || reservation.kind === "qps")
       return error(429, "rate_limited", retryAfter(nowS, reservation.nextS ?? nowS + policy.incidentInterval));
-    return { status: 200, body: incidentEnvelope(profile, "unavailable", reservation.nextS ?? nowS + policy.incidentInterval) };
+      return { status: 200, body: dashboardEnvelope(incidentEnvelope(profile, "unavailable", reservation.nextS ?? nowS + policy.incidentInterval)) };
   }
   alertBudget("incidents", reservation.used, policy.incidentLimit);
   const settings = trafficSettings(env, policy);
-  const result = await fetchIncidents(profile.area, allowedRoads, settings, nowS, deps.fetchImpl);
+  const result = nearbyDashboard ? await fetchNearbyIncidents(profile.area, allowedRoads, settings, nowS, deps.fetchImpl) :
+    await fetchIncidents(profile.area, allowedRoads, settings, nowS, deps.fetchImpl);
   if (Math.random() < 0.1) await pruneTrafficMetadata(env.DB, nowS);
   const next = nowS + policy.incidentInterval;
   if (result.kind !== "ok") {
     await recordFailure(env, "incidents", result, nowS);
     if (result.kind === "unauthorized") return disabled();
-    return { status: 200, body: incidentEnvelope(profile, "unavailable",
-      Math.max(next, nowS + (result.retryAfter ?? 0))) };
+    return { status: 200, body: dashboardEnvelope(incidentEnvelope(profile, "unavailable",
+      Math.max(next, nowS + (result.retryAfter ?? 0)))) };
   }
   console.info({ event: "traffic_provider_result", api: "incidents", status: "ok" });
-  return { status: 200, body: { ...incidentEnvelope(profile, "ok", next), ...result.data,
-    fetched_at: isoTraffic(result.fetchedS), display_until: isoTraffic(result.displayUntilS), attribution: settings.attribution } };
+  const nearbyData = result.data as NearbyIncidentData;
+  const roads = nearbyDashboard ? nearbyData.roads : [];
+  const roadsTruncated = nearbyDashboard ? nearbyData.roadsTruncated : false;
+  const restrictionCount = nearbyDashboard ? nearbyData.restrictionCount : 0;
+  const legacyData = { counts: result.data.counts, items: nearbyDashboard ? nearbyData.displayItems : result.data.items,
+    truncated: result.data.truncated };
+  const body: TrafficIncidentSnapshot = { ...incidentEnvelope(profile, "ok", next), ...legacyData,
+    fetched_at: isoTraffic(result.fetchedS), display_until: nearbyDashboard && policy.retainLastDisplay ? null :
+      isoTraffic(result.displayUntilS), attribution: settings.attribution };
+  return { status: 200, body: nearbyDashboard ? { ...body, roads, roads_truncated: roadsTruncated,
+    restriction_count: restrictionCount } : body };
+}
+
+export function getIncidents(env: Env, deviceId: string, nowS: number, profileId?: string,
+  deps: TrafficDependencies = {}): Promise<TrafficResult<TrafficIncidentSnapshot>> {
+  return getIncidentsInternal(env, deviceId, nowS, profileId, deps, false) as Promise<TrafficResult<TrafficIncidentSnapshot>>;
+}
+
+export function getNearbyTraffic(env: Env, deviceId: string, nowS: number,
+  deps: TrafficDependencies = {}): Promise<TrafficResult<TrafficNearbySnapshot>> {
+  return getIncidentsInternal(env, deviceId, nowS, undefined, deps, true) as Promise<TrafficResult<TrafficNearbySnapshot>>;
 }
