@@ -4,8 +4,10 @@
 #include <M5Unified.h>
 #include <WiFi.h>
 #include <Wire.h>
+#include <esp_attr.h>
 #include <esp_heap_caps.h>
 #include <esp_sntp.h>
+#include <esp_system.h>
 #include <mbedtls/base64.h>
 #include <time.h>
 
@@ -23,8 +25,12 @@
 #include "Favorites.hpp"
 #include "Weather.hpp"
 #include "JmaWeather.hpp"
+#include "Splash.hpp"
 #include "generated/Board.hpp"
 #include "generated/Layout.hpp"
+#include "generated/NetworkRecovery.hpp"
+#include "generated/Traffic.hpp"
+#include "FirmwareVersion.hpp"
 #if MIRUBA_HAS_KEYBOARD
 #include <M5UnitUnified.h>
 #include <M5UnitUnifiedKEYBOARD.h>
@@ -34,6 +40,9 @@
 #endif
 
 namespace miruba {
+constexpr uint32_t networkRestartSignature = 0x4D495255u;
+static RTC_NOINIT_ATTR uint32_t networkRestartMarker;
+
 constexpr uint16_t bg = 0x08A4;       // #091523
 constexpr uint16_t panel = 0x1107;    // #122338
 constexpr uint16_t white = 0xF7BF;    // #F0F5FF
@@ -70,6 +79,15 @@ struct NetworkMessage {
   JmaOverview jmaOverview{};
   bool jmaChartReady = false;
   bool jmaChartFailed = false;
+  bool hasTraffic = false;
+  bool hasTrafficIncidents = false;
+  bool hasTrafficProfiles = false;
+  bool trafficUnauthorized = false;
+  uint32_t trafficRetryAfter = 0;
+  uint32_t trafficGeneration = 0;
+  tab5::TrafficSnapshot traffic{};
+  tab5::TrafficIncidentSnapshot trafficIncidents{};
+  tab5::TrafficProfiles trafficProfiles{};
   uint32_t jmaChartLength = 0;
   char jmaChartObservedAt[21]{};
   char status[32]{};
@@ -77,7 +95,7 @@ struct NetworkMessage {
 
 class App {
   enum class WifiWork { Idle, ScanRequested, ScanReady, ScanFailed, JoinRequested, Joined, JoinFailed, Restore };
-  enum class FavoriteWork : uint8_t { None, List, Search, Add, Remove, Quote, BackgroundSummary, Weather, JmaOverview, JmaChart };
+  enum class FavoriteWork : uint8_t { None, List, Search, Add, Remove, Quote, BackgroundSummary, Weather, JmaOverview, JmaChart, Traffic, TrafficIncidents, TrafficProfiles };
   enum class FavoritePage : uint8_t { Closed, List, Search, Results, Detail };
   enum class WeatherPage : uint8_t { Current, Hourly, Daily, JmaOverview, JmaChart };
 
@@ -94,7 +112,7 @@ class App {
   std::atomic<uint32_t> favoriteRequestGeneration_{0};
   std::atomic<bool> favoriteViewingRequested_{false};
   char favoriteTicker_[32]{};
-  char favoriteRequestTicker_[32]{};
+  char favoriteRequestTicker_[33]{};
   char favoriteName_[64]{};
   char favoriteQuery_[24]{};
   char favoriteRequestQuery_[24]{};
@@ -107,6 +125,18 @@ class App {
   bool favoriteQuoteLoading_ = false;
   bool favoriteQuoteFailed_ = false;
   bool weatherMode_ = false;
+  bool trafficMode_ = false;
+  bool trafficIncidentsPage_ = false;
+  uint8_t trafficProfile_ = 0;
+  uint32_t trafficGeneration_ = 1;
+  uint8_t trafficListPage_ = 0;
+  bool trafficRouteExpired_ = false, trafficIncidentExpired_ = false;
+  uint32_t trafficRouteExpiresAt_ = 0, trafficIncidentExpiresAt_ = 0;
+  uint32_t trafficRouteNextFetchAt_ = 0, trafficIncidentNextFetchAt_ = 0;
+  tab5::TrafficSnapshot traffic_{};
+  tab5::TrafficIncidentSnapshot trafficIncidents_{};
+  tab5::TrafficProfiles trafficProfiles_{};
+  std::atomic<bool> trafficVisibleRequested_{false};
   WeatherPage weatherPage_ = WeatherPage::Current;
   bool weatherLoaded_ = false;
   bool weatherFailed_ = false;
@@ -168,6 +198,14 @@ class App {
   uint32_t lastTouch_ = 0;
   uint32_t lastManualRefresh_ = 0;
   std::atomic<bool> refreshRequested_{false};
+  std::atomic<bool> boardFetchInFlight_{false};
+  std::atomic<FavoriteWork> favoriteFetchInFlight_{FavoriteWork::None};
+  enum class LoadingMarker { None, Quote, EmptyQuote, FavoriteList, Weather, EmptyWeather };
+  LoadingMarker drawnLoading_ = LoadingMarker::None;
+  uint32_t spinnerDrawnAt_ = 0;
+  std::atomic<unsigned> networkReconnects_{0};
+  std::atomic<uint32_t> watchedNetworkOperation_{0};
+  bool restartedForNetwork_ = false;
   int page_ = 0;
   int period_ = 5;
   int brightness_ = 98;
@@ -219,8 +257,17 @@ class App {
       default: return "状態不明";
     }
   }
+  static uint16_t changeColor(int32_t changeBp, bool isVix, uint16_t unchangedColor = green) {
+    if (isVix)
+      return changeBp < 0 ? green : changeBp > 0 ? red : muted;
+    if (changeBp == 0) return unchangedColor;
+    return changeBp >= 0 ? green : red;
+  }
   static uint16_t changeColor(const tab5::Quote* q) {
-    return q && q->hasChange ? (q->changeBp >= 0 ? green : red) : white;
+    if (!q || !q->hasChange) return white;
+    const bool isVix = q->id == tab5::Symbol::VIX ||
+                       (q->custom && std::strcmp(q->ticker, "VIX.INDX") == 0);
+    return changeColor(q->changeBp, isVix);
   }
   static void priceText(int64_t price, char* out, size_t size) {
     const int64_t whole = price / 10000;
@@ -278,6 +325,80 @@ class App {
       case tab5::SessionEvent::Resume: return "再開";
       case tab5::SessionEvent::Close: return "終了";
       default: return "";
+    }
+  }
+  static void drawLoadingSpinner(int x, int y, uint32_t now) {
+    constexpr int offsets[8][2] = {{0, -9}, {6, -6}, {9, 0}, {6, 6},
+                                    {0, 9}, {-6, 6}, {-9, 0}, {-6, -6}};
+    const unsigned frame = (now / 120u) % 8;
+    auto& display = M5.Display;
+    for (unsigned i = 0; i < 8; ++i) {
+      const unsigned point = (frame + i) % 8;
+      const uint16_t shade = i < 3 ? blue : i < 5 ? muted : control;
+      display.fillCircle(x + offsets[point][0], y + offsets[point][1], 2, shade);
+    }
+  }
+  LoadingMarker loadingMarker() const {
+    if (!configured_ || !networkTask_ || diagnostic_ || wifiSettings_.page != WifiSettings::Page::Closed)
+      return LoadingMarker::None;
+
+    const bool connecting = !std::strcmp(status_, "CONFIG REQUIRED") ||
+                            !std::strcmp(status_, "CONFIGURED") ||
+                            !std::strcmp(status_, "JOINING") ||
+                            !std::strcmp(status_, "SYNCING NTP");
+    const bool online = !std::strcmp(status_, "ONLINE") || !std::strcmp(status_, "WEATHER ONLINE");
+    const bool canQueue = !rateLimitUntil_ && config_.wifiCount && (connecting || online);
+    const auto pending = favoriteWorkRequested_.load();
+    const auto inFlight = favoriteFetchInFlight_.load();
+    const auto requesting = [&](FavoriteWork work) {
+      return work != FavoriteWork::None && (inFlight == work || (canQueue && pending == work));
+    };
+
+    if (trafficMode_) {
+      const auto work = !trafficProfiles_.valid ? FavoriteWork::TrafficProfiles :
+                        trafficIncidentsPage_ ? FavoriteWork::TrafficIncidents : FavoriteWork::Traffic;
+      if (!requesting(work)) return LoadingMarker::None;
+      return LoadingMarker::FavoriteList;
+    }
+    if (weatherMode_) {
+      if (jmaChartZoomed_) return LoadingMarker::None;
+      const auto work = weatherPage_ == WeatherPage::JmaOverview ? FavoriteWork::JmaOverview :
+                        weatherPage_ == WeatherPage::JmaChart ? FavoriteWork::JmaChart : FavoriteWork::Weather;
+      if (!requesting(work)) return LoadingMarker::None;
+      return work == FavoriteWork::Weather && !weatherLoaded_ ? LoadingMarker::EmptyWeather : LoadingMarker::Weather;
+    }
+    if (favoritePage_ != FavoritePage::Closed && favoritePage_ != FavoritePage::Detail)
+      return requesting(favoriteWork_) ? LoadingMarker::FavoriteList : LoadingMarker::None;
+
+    const bool active = favoriteViewing_ ? requesting(FavoriteWork::Quote) :
+                        boardFetchInFlight_.load() ||
+                        (canQueue && (refreshRequested_.load() || (!board_.valid && connecting)));
+    if (!active) return LoadingMarker::None;
+    const auto* quote = currentQuote();
+    return !quote || !quote->hasPrice ? LoadingMarker::EmptyQuote : LoadingMarker::Quote;
+  }
+  void drawLoadingMarker(uint32_t now, bool drawLabel) {
+    if (drawnLoading_ == LoadingMarker::None) return;
+    spinnerDrawnAt_ = now;
+    if (drawnLoading_ == LoadingMarker::FavoriteList) {
+      drawLoadingSpinner(trafficMode_ ? 972 : 338, 126, now);
+      return;
+    }
+
+    if (drawLabel)
+      drawBoardButton(tab5::refresh, "取得中", BoardIcon::None, control, white);
+    drawLoadingSpinner(tab5::refresh.x + 22, tab5::refresh.y + 32, now);
+    if (drawnLoading_ == LoadingMarker::EmptyQuote) {
+      if (drawLabel) {
+        auto& display = M5.Display;
+        display.setTextDatum(lgfx::textdatum_t::middle_left);
+        display.setFont(&fonts::lgfxJapanGothic_20);
+        display.setTextColor(muted, panel);
+        display.drawString("データ取得中", 94, 307);
+      }
+      drawLoadingSpinner(72, 307, now);
+    } else if (drawnLoading_ == LoadingMarker::EmptyWeather) {
+      drawLoadingSpinner(640, 316, now);
     }
   }
   static void onTimeSynchronized(timeval* now) {
@@ -428,6 +549,45 @@ class App {
     if (configMutex_)
       xSemaphoreGive(configMutex_);
   }
+  void clearTrafficState() {
+    trafficVisibleRequested_ = false;
+    trafficGeneration_ = favoriteRequestGeneration_.fetch_add(1) + 1;
+    traffic_ = tab5::TrafficSnapshot{};
+    trafficIncidents_ = tab5::TrafficIncidentSnapshot{};
+    trafficProfiles_ = tab5::TrafficProfiles{};
+    trafficRouteExpiresAt_ = trafficIncidentExpiresAt_ = 0;
+    trafficRouteNextFetchAt_ = trafficIncidentNextFetchAt_ = 0;
+    trafficRouteExpired_ = trafficIncidentExpired_ = false;
+    trafficListPage_ = 0;
+    auto pending=favoriteWorkRequested_.load();
+    if(pending==FavoriteWork::Traffic || pending==FavoriteWork::TrafficIncidents || pending==FavoriteWork::TrafficProfiles)
+      favoriteWorkRequested_.compare_exchange_strong(pending,FavoriteWork::None);
+  }
+  void expireTrafficRoutes(bool expired) {
+    traffic_.valid = true; traffic_.status = tab5::TrafficStatus::Unavailable;
+    traffic_.fetchedAt[0] = traffic_.displayUntil[0] = traffic_.attribution[0] = 0;
+    for (uint8_t i = 0; i < traffic_.routeCount; ++i) {
+      auto& row = traffic_.routes[i];
+      row.durationS = row.delayS = row.affectedM = row.speedKmh = 0;
+      row.hasDuration = row.hasDelay = row.hasAffected = row.hasSpeed = false;
+      row.fetchedAt[0] = 0;
+    }
+    if (expired) {
+      for (auto& row : traffic_.routes) row = tab5::TrafficRoute{};
+      traffic_.routeCount = 0;
+    }
+    trafficRouteExpired_ = expired;
+  }
+  void expireTrafficIncidents(bool expired) {
+    trafficIncidents_.common.valid = true; trafficIncidents_.common.status = tab5::TrafficStatus::Unavailable;
+    trafficIncidents_.common.fetchedAt[0] = trafficIncidents_.common.displayUntil[0] =
+        trafficIncidents_.common.attribution[0] = 0;
+    trafficIncidents_.count = 0; trafficIncidents_.hasCounts = false; trafficIncidents_.truncated = false;
+    trafficIncidents_.all = trafficIncidents_.matched = trafficIncidents_.congestion =
+        trafficIncidents_.accident = trafficIncidents_.roadClosed = 0;
+    for (auto& item : trafficIncidents_.items) item = tab5::TrafficIncident{};
+    trafficIncidentExpired_ = expired;
+  }
   void publishConfig(const DeviceConfig& next, bool wifiOnly = false) {
     if (configMutex_)
       xSemaphoreTake(configMutex_, portMAX_DELAY);
@@ -439,6 +599,7 @@ class App {
       xSemaphoreGive(configMutex_);
     if (!wifiOnly)
       configured_ = true;
+    clearTrafficState();
     refreshRequested_ = true;
     if (!wifiOnly) {
       rateLimitUntil_ = 0;
@@ -458,6 +619,7 @@ class App {
     if (configMutex_)
       xSemaphoreGive(configMutex_);
     configured_ = false;
+    clearTrafficState();
     refreshRequested_ = false;
     rateLimitUntil_ = 0;
     clearBoard();
@@ -539,21 +701,34 @@ class App {
       drawFitted("更新停止", 248, 0, 110);
     }
     if (weatherMode_) {
-      d.fillRect(389, 0, 867, 80, bg);
+      d.fillRect(520, 0, 736, 80, bg);
       d.setTextDatum(lgfx::textdatum_t::middle_left);
       d.setFont(&fonts::lgfxJapanGothic_24);
       d.setTextColor(white, bg);
-      drawFitted("天気予報", 402, 39, 140);
+      drawFitted("天気予報", 532, 39, 140);
       d.setFont(&fonts::lgfxJapanGothic_24);
       d.setTextColor(muted, bg);
       const char* label = weather_.location[0] ? weather_.location : "現在地";
-      drawClipped(label, 558, 39, 666);
+      drawClipped(label, 688, 39, 428);
+      drawBoardButton({1124,20,120,38},"交通",BoardIcon::None,control,white);
       drawBatteryIndicator(false, true);
       return;
     }
-    drawMarketStatus("東京", board_.jp, 389, 174);
-    drawMarketStatus("米国", board_.us, 576, 290);
-    drawFX();
+    if (trafficMode_) {
+      d.fillRect(888,0,368,80,bg);
+      d.setTextDatum(lgfx::textdatum_t::middle_left);
+      d.setFont(&fonts::lgfxJapanGothic_20);
+      d.setTextColor(white, bg);
+      d.drawString("交通情報", 532, 39);
+      const bool replayTraffic = (traffic_.valid && traffic_.mode == tab5::TrafficMode::Replay) ||
+          (!traffic_.valid && trafficProfiles_.valid && trafficProfiles_.mode == tab5::TrafficMode::Replay);
+      d.setTextColor(replayTraffic ? amber : muted, bg);
+      d.drawString(replayTraffic ? "REPLAY" : "LIVE", 690, 39);
+    } else {
+      drawMarketStatus("東京", board_.jp, 389, 174);
+      drawMarketStatus("米国", board_.us, 576, 290);
+      drawFX();
+    }
     drawBatteryIndicator(false, true);
   }
 
@@ -604,6 +779,7 @@ class App {
     if (index < 0 || !board_.quotes[index].hasPrice) {
       d.setTextColor(muted, card);
       d.drawString("取得待ち", 908, 49);
+      drawBoardButton({1132,48,112,28},"交通",BoardIcon::None,control,white);
       return;
     }
     const auto& q = board_.quotes[index];
@@ -625,7 +801,8 @@ class App {
     d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setFont(&fonts::lgfxJapanGothic_20);
     d.setTextColor(q.quality == 1 ? amber : muted, card);
-    drawFitted(info, 908, 52, 326);
+    drawFitted(info, 908, 52, 218);
+    drawBoardButton({1132,48,112,28},"交通",BoardIcon::None,control,white);
   }
   const tab5::Quote* currentQuote() const {
     if (favoriteViewing_)
@@ -809,7 +986,7 @@ class App {
             char change[20];
             snprintf(change, sizeof(change), "%+.2f%%", summary->changeBp / 100.0);
             d.setFont(&fonts::lgfxJapanGothic_24);
-            d.setTextColor(summary->changeBp > 0 ? green : summary->changeBp < 0 ? red : muted, panel);
+            d.setTextColor(changeColor(summary->changeBp, std::strcmp(summary->ticker, "VIX.INDX") == 0, muted), panel);
             drawFitted(change, right, rect.y + 23, 124, 1.08f);
           }
           char freshness[64];
@@ -956,6 +1133,131 @@ class App {
       d.setTextColor(selected ? bg : white, selected ? selectedControl : panel);
       d.drawString(labels[i], xs[i] + 112, 131);
     }
+  }
+
+  void drawTraffic() {
+    auto& d = M5.Display;
+    drawBoardButton({40, 104, 190, 54}, "区間", BoardIcon::None,
+                    trafficIncidentsPage_ ? panel : selectedControl, trafficIncidentsPage_ ? white : bg);
+    drawBoardButton({244, 104, 230, 54}, "事故・規制", BoardIcon::None,
+                    trafficIncidentsPage_ ? selectedControl : panel, trafficIncidentsPage_ ? bg : white);
+    const char* profileName = trafficProfile_ < trafficProfiles_.count ? trafficProfiles_.items[trafficProfile_].name : "プロファイル";
+    drawBoardButton({488, 104, 190, 54}, profileName, BoardIcon::None, control, white);
+    drawBoardButton({1020, 104, 220, 54}, "更新", BoardIcon::Refresh, control, white);
+    const bool incident = trafficIncidentsPage_;
+    const auto& common = incident ? trafficIncidents_.common : traffic_;
+    d.fillRoundRect(40, 174, 1198, 432, 16, panel);
+    d.setTextDatum(lgfx::textdatum_t::top_left);
+    d.setFont(&fonts::lgfxJapanGothic_20);
+    auto drawStatus = [&](tab5::TrafficStatus status, bool valid) {
+      d.setTextColor(muted, panel);
+      if (!valid) d.drawString(incident ? "事故・規制を取得しています" : "区間データを取得しています", 72, 208);
+      else if (status == tab5::TrafficStatus::Disabled) d.drawString("交通データは未設定です", 72, 208);
+      else if (incident ? trafficIncidentExpired_ : trafficRouteExpired_) d.drawString("表示期限切れ", 72, 208);
+      else if (status == tab5::TrafficStatus::Unavailable) d.drawString(incident ? "事故・規制データは利用できません" : "交通データは利用できません", 72, 208);
+      else if (incident) d.drawString("該当する事故・規制はありません", 72, 208);
+      else d.drawString("登録区間はありません", 72, 208);
+    };
+    if (!common.valid || common.status == tab5::TrafficStatus::Disabled) {
+      drawStatus(common.status, common.valid);
+    } else if (!incident) {
+      constexpr int pageSize = 5;
+      const int pages = std::max(1, (traffic_.routeCount + pageSize - 1) / pageSize);
+      if (trafficListPage_ >= pages) trafficListPage_ = pages - 1;
+      const int start = trafficListPage_ * pageSize;
+      const int end = std::min<int>(traffic_.routeCount, start + pageSize);
+      for (int i=start;i<end;++i) {
+        const auto& route=traffic_.routes[i]; const int y=188+(i-start)*72;
+        const bool matched = route.status==tab5::TrafficRouteStatus::Ok && route.match==tab5::TrafficMatch::Matched;
+        const uint16_t badge = route.status==tab5::TrafficRouteStatus::RouteChanged || route.match==tab5::TrafficMatch::Changed ? red :
+          matched && route.hasDelay && route.delayS>=900 ? red :
+          route.status==tab5::TrafficRouteStatus::Quota ? amber :
+          matched && route.hasDelay && route.delayS>0 ? amber : matched ? green : muted;
+        const char* road = route.roadNumber[0] ? route.roadNumber : "道路";
+        d.fillRoundRect(60,y,104,34,7,badge); d.setTextDatum(lgfx::textdatum_t::middle_center);
+        d.setTextColor(bg,badge); drawFitted(road,112,y+17,94);
+        d.setTextDatum(lgfx::textdatum_t::top_left); d.setTextColor(white,panel);
+        char heading[300]; snprintf(heading,sizeof(heading),"%s%s%s%s%s%s%s",route.name,
+          route.direction[0]?"・":"",route.direction,route.from[0]?"  ":"",route.from,
+          route.to[0]?" → ":"",route.to);
+        drawFitted(heading,178,y,1010);
+        d.setTextColor(muted,panel); char values[160];
+        if (route.status==tab5::TrafficRouteStatus::RouteChanged || route.match==tab5::TrafficMatch::Changed)
+          strlcpy(values,"別経路・区間を確認できません",sizeof(values));
+        else if (route.status==tab5::TrafficRouteStatus::Quota) strlcpy(values,"取得上限・次回の更新をお待ちください",sizeof(values));
+        else if (route.status==tab5::TrafficRouteStatus::Disabled) strlcpy(values,"この区間の取得は無効です",sizeof(values));
+        else if (route.status==tab5::TrafficRouteStatus::Error || !matched) strlcpy(values,"交通状況を取得できません",sizeof(values));
+        else if (common.status==tab5::TrafficStatus::Unavailable || !common.displayUntil[0])
+          strlcpy(values,"交通数値は現在表示できません",sizeof(values));
+        else {
+          char duration[24]="所要 --", delay[24]="遅延 --", affected[24]="影響 --";
+          if(route.hasDuration) snprintf(duration,sizeof(duration),"所要 %ld分",(long)((route.durationS+30)/60));
+          if(route.hasDelay) snprintf(delay,sizeof(delay),"遅延 +%ld分",(long)((route.delayS+30)/60));
+          if(route.hasAffected) snprintf(affected,sizeof(affected),"影響 %.1fkm",route.affectedM/1000.0);
+          if(route.hasSpeed) snprintf(values,sizeof(values),"%s   %s   %s   事故区間 %ldkm/h",duration,delay,affected,(long)route.speedKmh);
+          else snprintf(values,sizeof(values),"%s   %s   %s",duration,delay,affected);
+        }
+        drawFitted(values,178,y+33,1010);
+      }
+      if (!traffic_.routeCount) {
+        if (common.status == tab5::TrafficStatus::Unavailable) drawStatus(common.status,true);
+        else if (trafficProfile_ < trafficProfiles_.count && !std::strcmp(trafficProfiles_.items[trafficProfile_].id,"nearby")) {
+          d.setTextColor(muted,panel); d.drawString("近くに交通情報はありません",72,208);
+        } else drawStatus(common.status, true);
+      }
+      else if (pages > 1) { char pageLabel[24]; snprintf(pageLabel,sizeof(pageLabel),"区間 %d/%d",trafficListPage_+1,pages); d.setTextColor(muted,panel); d.drawString(pageLabel,1050,552); }
+    } else {
+      if (common.status==tab5::TrafficStatus::Unavailable) drawStatus(common.status,true);
+      else if (!trafficIncidents_.count) {
+        if (trafficIncidents_.hasCounts && trafficIncidents_.all > 0 && trafficIncidents_.matched == 0) {
+          d.setTextColor(muted,panel); d.drawString("事故・規制情報はありますが、登録区間にはありません",72,208);
+        } else drawStatus(common.status, true);
+      }
+      else {
+        constexpr int pageSize=5;
+        const int pages=std::max(1,(trafficIncidents_.count+pageSize-1)/pageSize);
+        if (trafficListPage_ >= pages) trafficListPage_ = pages - 1;
+        const int start=trafficListPage_*pageSize;
+        const int end=std::min<int>(trafficIncidents_.count,start+pageSize);
+        if(trafficIncidents_.areaName[0]) { d.setTextColor(muted,panel); drawFitted(trafficIncidents_.areaName,60,176,1100); }
+        for(int i=start;i<end;++i) {
+          const auto& item=trafficIncidents_.items[i]; const int y=trafficIncidents_.areaName[0]?204+(i-start)*66:188+(i-start)*72;
+          const char* category="その他";
+          switch(item.category) {
+            case tab5::TrafficIncidentCategory::Accident: category="事故"; break;
+            case tab5::TrafficIncidentCategory::Congestion: category="渋滞"; break;
+            case tab5::TrafficIncidentCategory::Roadworks: category="工事"; break;
+            case tab5::TrafficIncidentCategory::LaneClosed: category="車線規制"; break;
+            case tab5::TrafficIncidentCategory::RoadClosed: category="通行止め"; break;
+            case tab5::TrafficIncidentCategory::Other: category="その他"; break;
+            default: category="不明"; break;
+          }
+          const uint16_t badge=item.category==tab5::TrafficIncidentCategory::Accident || item.category==tab5::TrafficIncidentCategory::RoadClosed ? red : amber;
+          d.fillRoundRect(60,y,112,34,7,badge); d.setTextDatum(lgfx::textdatum_t::middle_center); d.setTextColor(bg,badge); drawFitted(category,116,y+17,102);
+          d.setTextDatum(lgfx::textdatum_t::top_left); d.setTextColor(white,panel);
+          char heading[260]; snprintf(heading,sizeof(heading),"%s・%s%s%s%s%s%s",item.roadNumber[0]?item.roadNumber:"場所情報なし",
+            item.direction[0]?item.direction:"方向不明",item.from[0]?"  ":"",item.from,item.to[0]?" → ":"",item.to,"");
+          drawFitted(heading,184,y,1000);
+          char details[128]=""; size_t at=0;
+          if(item.hasLength) at+=snprintf(details+at,sizeof(details)-at,"影響 %.1fkm",item.lengthM/1000.0);
+          if(item.hasDelay) snprintf(details+at,sizeof(details)-at,"%s遅延 %ld分",at?"   ":"",(long)((item.delayS+30)/60));
+          else snprintf(details+at,sizeof(details)-at,"%s遅延 --",at?"   ":"");
+          char reportAt[24]; int64_t reported=0; epochDateTimeText(tab5::detail::timestamp(item.lastReportAt,reported)?reported:0,reportAt,sizeof(reportAt));
+          char line[200]; snprintf(line,sizeof(line),"%s%s報告 %s",details,details[0]?"   ":"",reportAt);
+          d.setTextColor(muted,panel); drawFitted(line,184,y+33,1000);
+        }
+        if(pages>1) { char pageLabel[24]; snprintf(pageLabel,sizeof(pageLabel),"事故・規制 %d/%d",trafficListPage_+1,pages); d.setTextColor(muted,panel); d.drawString(pageLabel,1000,552); }
+      }
+      if(trafficIncidents_.hasCounts) { char counts[100]; snprintf(counts,sizeof(counts),"全%lu  該当%lu  渋滞%lu  事故%lu  通行止め%lu%s",(unsigned long)trafficIncidents_.all,(unsigned long)trafficIncidents_.matched,(unsigned long)trafficIncidents_.congestion,(unsigned long)trafficIncidents_.accident,(unsigned long)trafficIncidents_.roadClosed,trafficIncidents_.truncated?"  (20件まで)":""); d.setTextColor(muted,panel); drawFitted(counts,60,540,900); }
+    }
+    char fetched[24], nextFetch[24], time[420];
+    int64_t fetchedEpoch = 0, nextEpoch = 0;
+    epochDateTimeText(tab5::detail::timestamp(common.fetchedAt, fetchedEpoch) ? fetchedEpoch : 0, fetched, sizeof(fetched));
+    epochDateTimeText(tab5::detail::timestamp(common.nextFetchAt, nextEpoch) ? nextEpoch : 0, nextFetch, sizeof(nextFetch));
+    d.setTextColor(muted,panel);
+    snprintf(time,sizeof(time),"%s 取得 %s  次回 %s  %s  参考情報・道路管理者の案内を確認してください",
+      common.mode==tab5::TrafficMode::Replay?"REPLAY":"LIVE",fetched,nextFetch,common.attribution[0]?common.attribution:"TomTom");
+    drawFitted(time,60,576,1150);
   }
 
   static bool nextJmaLine(const char* text, size_t length, size_t& offset, size_t& start,
@@ -1385,7 +1687,7 @@ class App {
               char change[24];
               snprintf(change, sizeof(change), "%+.2f%%", summary->changeBp / 100.0);
               d.setFont(&fonts::lgfxJapanGothic_20);
-              d.setTextColor(summary->changeBp > 0 ? green : summary->changeBp < 0 ? red : muted, panel);
+              d.setTextColor(changeColor(summary->changeBp, std::strcmp(summary->ticker, "VIX.INDX") == 0, muted), panel);
               drawFitted(change, 1210, y + 5, 150);
             }
             if (summary) {
@@ -1503,6 +1805,14 @@ class App {
     drawBoardButton(tab5::automatic, "相場へ", BoardIcon::Back, control, white);
     drawBoardButton(tab5::refresh, "天気を更新", BoardIcon::Refresh, control, white);
   }
+  void drawTrafficControls() {
+    M5.Display.fillRect(24, 630, 1232, 80, bg);
+    drawBoardButton(tab5::automatic, "相場へ", BoardIcon::Back, control, white);
+    const int count = trafficIncidentsPage_ ? trafficIncidents_.count : traffic_.routeCount;
+    const int pages = std::max(1, (count + 4) / 5);
+    char page[32]; snprintf(page,sizeof(page),"ページ %d/%d",std::min<int>(trafficListPage_+1,pages),pages);
+    drawBoardButton(tab5::pages, page, BoardIcon::Compare, control, white);
+  }
   void drawSetup() {
     auto& d = M5.Display;
     d.fillScreen(bg);
@@ -1570,7 +1880,7 @@ class App {
     d.setFont(&fonts::lgfxJapanGothic_20);
     d.setTextColor(muted, bg);
     char line[64];
-    snprintf(line, sizeof(line), "FW 0.1.0   Uptime %lus", static_cast<unsigned long>(millis() / 1000));
+    snprintf(line, sizeof(line), "FW %s   Uptime %lus", firmwareVersion, static_cast<unsigned long>(millis() / 1000));
     d.drawString(line, 32, 110);
   }
   void drawDiagnostic() {
@@ -1585,7 +1895,7 @@ class App {
     d.drawString("地点名 HeartRails Geo API", 32, 360);
     d.drawString("出典：「位置参照情報ダウンロードサービス」（国土交通省）を加工して作成", 32, 392);
     char line[160];
-    snprintf(line, sizeof(line), "FW 0.1.0   Uptime %lus", static_cast<unsigned long>(millis() / 1000));
+    snprintf(line, sizeof(line), "FW %s   Uptime %lus", firmwareVersion, static_cast<unsigned long>(millis() / 1000));
     d.drawString(line, 32, 110);
     snprintf(line, sizeof(line), "Wi-Fi %s   API %s",
              WiFi.status() == WL_CONNECTED ? "connected" : "offline",
@@ -1606,9 +1916,10 @@ class App {
     }
   }
   void redraw() {
+    drawnLoading_ = loadingMarker();
     DrawLayout layout = wifiSettings_.page != WifiSettings::Page::Closed ? DrawLayout::Wifi :
                         !configured_ ? DrawLayout::Setup : diagnostic_ ? DrawLayout::Diagnostic :
-                        weatherMode_ ? DrawLayout::Weather :
+                        trafficMode_ ? DrawLayout::Weather : weatherMode_ ? DrawLayout::Weather :
                         favoritePage_ == FavoritePage::Detail ? DrawLayout::FavoriteDetail :
                         favoritePage_ != FavoritePage::Closed ? DrawLayout::FavoriteModal : DrawLayout::Board;
     if (layout != lastDrawLayout_) {
@@ -1627,6 +1938,9 @@ class App {
       drawDiagnostic();
       return;
     }
+    if (trafficMode_) {
+      drawHeader(); drawTraffic(); drawTrafficControls(); drawLoadingMarker(millis(), true); return;
+    }
     if (weatherMode_) {
       if (jmaChartZoomed_ && weatherPage_ == WeatherPage::JmaChart) {
         drawJmaChartZoomed();
@@ -1635,6 +1949,7 @@ class App {
       drawHeader();
       drawWeather();
       drawWeatherControls();
+      drawLoadingMarker(millis(), true);
       return;
     }
     if (favoritePage_ == FavoritePage::Detail) {
@@ -1642,17 +1957,41 @@ class App {
       drawMain();
       drawRows();
       drawFavoriteDetailControls();
+      drawLoadingMarker(millis(), true);
       return;
     }
     if (favoritePage_ != FavoritePage::Closed) {
       drawHeader();
       drawFavoritesPage();
+      drawLoadingMarker(millis(), true);
       return;
     }
     drawHeader();
     drawMain();
     drawRows();
     drawControls();
+    drawLoadingMarker(millis(), true);
+  }
+
+  void requestTraffic(bool incidents = false) {
+    if (configMutex_) xSemaphoreTake(configMutex_, portMAX_DELAY);
+    trafficGeneration_ = favoriteRequestGeneration_.fetch_add(1) + 1;
+    favoriteWork_ = incidents ? FavoriteWork::TrafficIncidents : FavoriteWork::Traffic;
+    favoriteRequestTicker_[0] = 0;
+    strlcpy(favoriteRequestTicker_, trafficProfile_ < trafficProfiles_.count ? trafficProfiles_.items[trafficProfile_].id : "", sizeof(favoriteRequestTicker_));
+    trafficVisibleRequested_ = true;
+    favoriteWorkRequested_ = favoriteWork_;
+    if (configMutex_) xSemaphoreGive(configMutex_);
+  }
+  void requestVisibleTraffic() {
+    if (!trafficProfiles_.valid) {
+      if (configMutex_) xSemaphoreTake(configMutex_, portMAX_DELAY);
+      trafficGeneration_ = favoriteRequestGeneration_.fetch_add(1) + 1;
+      favoriteWork_ = FavoriteWork::TrafficProfiles;
+      trafficVisibleRequested_ = true;
+      favoriteWorkRequested_ = FavoriteWork::TrafficProfiles;
+      if (configMutex_) xSemaphoreGive(configMutex_);
+    } else requestTraffic(trafficIncidentsPage_);
   }
   void updateBrightness(uint32_t now) {
     struct tm local{};
@@ -1799,6 +2138,15 @@ class App {
         continue;
       if (c == '\n') {
         inputLine_[inputLength_] = 0;
+        if (!inputOverflow_ && std::strcmp(inputLine_, "NETWORK_STATUS") == 0) {
+          Serial.printf("TAB5 NETWORK uptime_s=%lu reset=%u network_restart=%u reconnects=%u wifi=%s api=\"%s\" focus=%s fw=%s\n",
+                        static_cast<unsigned long>(now / 1000u), unsigned(esp_reset_reason()),
+                        unsigned(restartedForNetwork_), networkReconnects_.load(),
+                        WiFi.status() == WL_CONNECTED ? "connected" : "offline", status_,
+                        name(selection_.current()), firmwareVersion);
+          clearInput();
+          continue;
+        }
         if (!inputOverflow_ && std::strcmp(inputLine_, "INPUT_STATUS") == 0) {
           unsigned supported = 0;
           for (unsigned index = 0; index < wifiSettings_.count; ++index)
@@ -1856,11 +2204,13 @@ class App {
         const bool hasNewFavoriteResult = next->hasFavorites || next->hasFavoriteQuote ||
                                           next->hasFavoriteSummary || next->favoriteRequestResult ||
                                           next->hasWeather || next->weatherFailed || next->hasJmaOverview ||
-                                          next->jmaOverviewFailed || next->jmaChartReady || next->jmaChartFailed;
+                                          next->jmaOverviewFailed || next->jmaChartReady || next->jmaChartFailed ||
+                                          next->hasTraffic || next->hasTrafficIncidents || next->hasTrafficProfiles || next->trafficUnauthorized || next->trafficRetryAfter;
         const bool hasPreviousFavoriteResult = previous->hasFavorites || previous->hasFavoriteQuote ||
                                                previous->hasFavoriteSummary || previous->favoriteRequestResult ||
                                                previous->hasWeather || previous->weatherFailed || previous->hasJmaOverview ||
-                                               previous->jmaOverviewFailed || previous->jmaChartReady || previous->jmaChartFailed;
+                                               previous->jmaOverviewFailed || previous->jmaChartReady || previous->jmaChartFailed ||
+                                               previous->hasTraffic || previous->hasTrafficIncidents || previous->hasTrafficProfiles || previous->trafficUnauthorized || previous->trafficRetryAfter;
         if (!hasNewFavoriteResult && hasPreviousFavoriteResult &&
             next->configGeneration == previous->configGeneration) {
           next->hasFavorites = previous->hasFavorites;
@@ -1884,6 +2234,15 @@ class App {
           next->jmaChartLength = previous->jmaChartLength;
           std::memcpy(next->jmaChartObservedAt, previous->jmaChartObservedAt,
                       sizeof(next->jmaChartObservedAt));
+          next->hasTraffic = previous->hasTraffic;
+          next->hasTrafficIncidents = previous->hasTrafficIncidents;
+          next->hasTrafficProfiles = previous->hasTrafficProfiles;
+          next->trafficUnauthorized = previous->trafficUnauthorized;
+          next->trafficRetryAfter = previous->trafficRetryAfter;
+          next->trafficGeneration = previous->trafficGeneration;
+          next->traffic = previous->traffic;
+          next->trafficIncidents = previous->trafficIncidents;
+          next->trafficProfiles = previous->trafficProfiles;
         }
         if (!next->hasBoard && previous->hasBoard) {
           next->hasBoard = true;
@@ -1896,6 +2255,14 @@ class App {
       delete next;
   }
   static void networkTaskEntry(void* context) { static_cast<App*>(context)->networkLoop(); }
+  static void restartForNetwork() {
+    networkRestartMarker = networkRestartSignature;
+    esp_restart();
+  }
+  void watchNetworkOperation() {
+    const uint32_t now = millis();
+    watchedNetworkOperation_ = now ? now : UINT32_MAX;
+  }
   static uint32_t nextPollSeconds(const tab5::Board& board, int64_t now) {
     if (board.replay)
       return board.pollSeconds;
@@ -2268,7 +2635,7 @@ class App {
                            uint8_t* response, uint32_t generation, bool replay,
                            uint32_t& doNotSendBefore) {
     FavoriteWork work = FavoriteWork::None;
-    char tickerValue[32]{};
+    char tickerValue[33]{};
     char query[24]{};
     uint32_t favoriteGeneration = 0;
     if (configMutex_)
@@ -2279,6 +2646,7 @@ class App {
         xSemaphoreGive(configMutex_);
       return;
     }
+    favoriteFetchInFlight_ = work;
     strlcpy(tickerValue, favoriteRequestTicker_, sizeof(tickerValue));
     strlcpy(query, favoriteRequestQuery_, sizeof(query));
     favoriteGeneration = favoriteRequestGeneration_.load();
@@ -2302,6 +2670,15 @@ class App {
         break;
       case FavoriteWork::JmaChart:
         strlcpy(path, "/v1/weather/jma/chart", sizeof(path));
+        break;
+      case FavoriteWork::Traffic:
+        snprintf(path, sizeof(path), "/v1/traffic?profile=%s", tickerValue);
+        break;
+      case FavoriteWork::TrafficIncidents:
+        snprintf(path, sizeof(path), "/v1/traffic/incidents?profile=%s", tickerValue);
+        break;
+      case FavoriteWork::TrafficProfiles:
+        strlcpy(path, "/v1/traffic/profiles", sizeof(path));
         break;
       case FavoriteWork::Search: {
         size_t at = strlcpy(path, "/v1/tickers?q=", sizeof(path));
@@ -2333,11 +2710,16 @@ class App {
     }
     char chartObservedAt[21]{};
     const uint8_t chartStagingSlot = 1 - jmaChartPublishedSlot_.load(std::memory_order_acquire);
+    const bool trafficWork = work == FavoriteWork::Traffic || work == FavoriteWork::TrafficIncidents || work == FavoriteWork::TrafficProfiles;
+    if (trafficWork && (!trafficVisibleRequested_.load() || favoriteGeneration != favoriteRequestGeneration_.load())) {
+      favoriteFetchInFlight_ = FavoriteWork::None;
+      return;
+    }
     auto result = work == FavoriteWork::JmaChart
         ? fetchApi(config, path, method, jmaChartBuffers_[chartStagingSlot], 262144, 18000,
                    transport::ContentMode::Png, chartObservedAt)
         : fetchApi(config, path, method, response, 32768,
-                   work == FavoriteWork::Weather || work == FavoriteWork::JmaOverview ? 18000 : 5000);
+                   trafficWork ? 35000 : work == FavoriteWork::Weather || work == FavoriteWork::JmaOverview ? 18000 : 5000);
     if (work == FavoriteWork::Weather && result.error == FetchError::None && result.status == 404)
       result = fetchApi(config, "/v1/weather", HTTP_METHOD_GET, response, 32768, 18000);
     message.configGeneration = generation;
@@ -2379,11 +2761,22 @@ class App {
       }
     }
     if (result.error != FetchError::None || result.status != 200) {
-      if (result.status == 429) {
+      if (work == FavoriteWork::Traffic || work == FavoriteWork::TrafficIncidents || work == FavoriteWork::TrafficProfiles) {
+        message.trafficGeneration = favoriteGeneration;
+        message.trafficUnauthorized = result.status == 401 || result.status == 403;
+        message.favoriteRequestResult = true;
+      }
+      const bool trafficWork = work == FavoriteWork::Traffic || work == FavoriteWork::TrafficIncidents || work == FavoriteWork::TrafficProfiles;
+      if (result.status == 429 && trafficWork) {
+        const uint32_t fallback = work == FavoriteWork::TrafficIncidents ? 1800 : 900;
+        message.trafficRetryAfter = result.retryAfter > 0 && result.retryAfter <= 86400 ? result.retryAfter : fallback;
+      } else if (result.status == 429) {
         message.retryAfter = result.retryAfter > 0 && result.retryAfter <= 900
                                  ? result.retryAfter : 900;
         doNotSendBefore = millis() + message.retryAfter * 1000u;
       }
+      if (trafficWork && result.status != 401 && result.status != 403 && !message.trafficRetryAfter)
+        message.trafficRetryAfter = work == FavoriteWork::TrafficIncidents ? 1800 : 900;
       strlcpy(message.status, result.status == 404 ? "TICKER NOT FOUND" :
               result.status == 429 ? "RATE LIMITED" : "FAVORITES ERROR", sizeof(message.status));
       if (work == FavoriteWork::Weather || work == FavoriteWork::JmaOverview || work == FavoriteWork::JmaChart) {
@@ -2439,6 +2832,21 @@ class App {
       }
       message.favoriteRequestResult = true;
       if (!valid) strlcpy(message.status, "JMA CHART BAD RESPONSE", sizeof(message.status));
+    } else if (work == FavoriteWork::Traffic) {
+      valid = tab5::decodeTraffic(json, result.length, message.traffic);
+      message.hasTraffic = valid;
+        message.trafficGeneration = favoriteGeneration;
+      message.favoriteRequestResult = true;
+    } else if (work == FavoriteWork::TrafficIncidents) {
+      valid = tab5::decodeTrafficIncidents(json, result.length, message.trafficIncidents);
+      message.hasTrafficIncidents = valid;
+      message.trafficGeneration = favoriteGeneration;
+      message.favoriteRequestResult = true;
+    } else if (work == FavoriteWork::TrafficProfiles) {
+      valid = tab5::decodeTrafficProfiles(json, result.length, message.trafficProfiles);
+      message.hasTrafficProfiles = valid;
+      message.trafficGeneration = favoriteGeneration;
+      message.favoriteRequestResult = true;
     } else if (work == FavoriteWork::BackgroundSummary) {
       valid = parseFavoriteSummary(json, result.length, message.favoriteSummary, message.favorites);
       message.hasFavoriteSummary = valid;
@@ -2455,6 +2863,9 @@ class App {
                                  message.favoriteQuote);
       message.hasFavoriteQuote = valid;
     }
+    if (trafficWork && !valid && result.status == 200 && !message.trafficRetryAfter)
+      message.trafficRetryAfter = work == FavoriteWork::TrafficIncidents ? 1800 : 900;
+    if (trafficWork && !valid) strlcpy(message.status, "TRAFFIC BAD RESPONSE", sizeof(message.status));
     report(message, valid ? (work == FavoriteWork::Weather || work == FavoriteWork::JmaOverview || work == FavoriteWork::JmaChart ? "WEATHER ONLINE" : "ONLINE") :
                            (work == FavoriteWork::Weather || work == FavoriteWork::JmaOverview || work == FavoriteWork::JmaChart ? "WEATHER BAD RESPONSE" : "BAD FAVORITES"),
            networkQueue_);
@@ -2485,6 +2896,7 @@ class App {
     uint32_t lastWeatherRequest = 0;
     bool replayMode = false;
     bool summaryPending = true;
+    tab5::NetworkRecovery recovery;
     static NetworkMessage message;
     DeviceConfig deviceConfig{};
     uint8_t* response =
@@ -2515,6 +2927,13 @@ class App {
       const uint32_t generation = copyConfig(deviceConfig, endpointGeneration);
       message.configGeneration = generation;
       message.retryAfter = 0;
+      message.hasTraffic = message.hasTrafficIncidents = message.hasTrafficProfiles = false;
+      message.trafficUnauthorized = false;
+      message.trafficRetryAfter = 0;
+      message.trafficGeneration = 0;
+      message.traffic = tab5::TrafficSnapshot{};
+      message.trafficIncidents = tab5::TrafficIncidentSnapshot{};
+      message.trafficProfiles = tab5::TrafficProfiles{};
       if (generation != observedGeneration) {
         observedGeneration = generation;
         wifiIndex = 0;
@@ -2525,6 +2944,7 @@ class App {
         observedEndpointGeneration = endpointGeneration;
         authPaused = false;
         doNotSendBefore = 0;
+        recovery = {};
       }
       if (authPaused || deviceConfig.wifiCount == 0 ||
           (doNotSendBefore != 0 && static_cast<int32_t>(millis() - doNotSendBefore) < 0)) {
@@ -2533,6 +2953,7 @@ class App {
       }
       doNotSendBefore = 0;
       if (WiFi.status() != WL_CONNECTED) {
+        recovery.otherResult();
         WiFi.disconnect(false, false);
         if (deviceConfig.wifiCount) {
           const auto& network = deviceConfig.wifi[wifiIndex % deviceConfig.wifiCount];
@@ -2596,6 +3017,7 @@ class App {
         const FavoriteWork pending = favoriteWorkRequested_.load();
         if (pending == FavoriteWork::Weather) lastWeatherRequest = millis();
         performFavoriteWork(deviceConfig, message, response, generation, replayMode, doNotSendBefore);
+        favoriteFetchInFlight_ = FavoriteWork::None;
         refreshRequested_ = false;
         if (summaryPending && !weatherVisibleRequested_.load()) {
           FavoriteWork expected = FavoriteWork::None;
@@ -2604,7 +3026,28 @@ class App {
         }
         continue;
       }
+      if (recovery.canWatchOperation())
+        watchNetworkOperation();
+      boardFetchInFlight_ = true;
       FetchResult fetch = fetchBoard(deviceConfig, response, 32768);
+      boardFetchInFlight_ = false;
+      watchedNetworkOperation_ = 0;
+      const bool linkFailure = fetch.error == FetchError::Network || fetch.error == FetchError::Timeout;
+      if (!linkFailure || WiFi.status() != WL_CONNECTED) {
+        recovery.otherResult();
+      } else if (wifiWork_ == WifiWork::Idle && recovery.transportFailed()) {
+        networkReconnects_.fetch_add(1);
+        report(message, "WIFI RECONNECTING", networkQueue_);
+        // A stale hosted Wi-Fi link can still report WL_CONNECTED. If its
+        // disconnect also fails, restart the P4 to reinitialize the C6 link.
+        watchNetworkOperation();
+        const bool disconnected = WiFi.disconnect(false, false, 1000);
+        watchedNetworkOperation_ = 0;
+        if (disconnected || WiFi.status() != WL_CONNECTED)
+          continue;
+        if (wifiWork_ == WifiWork::Idle)
+          restartForNetwork();
+      }
       bool fetchOkay = false;
       bool forceRateWait = false;
       uint32_t waitSeconds = delaySeconds;
@@ -2638,6 +3081,7 @@ class App {
         report(message, "ONLINE", networkQueue_);
         message.hasBoard = false;
         fetchOkay = true;
+        recovery.boardReceived();
         delaySeconds = 5;
         summaryPending = true;
       } else
@@ -2833,7 +3277,21 @@ class App {
       }
       return;
     }
+    const bool trafficEntry = (!weatherMode_ && tab5::Rect{1132,48,112,28}.has(x,y)) ||
+                              (weatherMode_ && tab5::Rect{1124,20,120,38}.has(x,y));
+    if (trafficEntry && !diagnostic_) {
+      trafficMode_=true; weatherMode_=false; weatherVisibleRequested_=false; favoritePage_=FavoritePage::Closed;
+      trafficVisibleRequested_=true;
+      requestVisibleTraffic();
+      redraw(); return;
+    }
     if (tab5::Rect{248, 20, 120, 38}.has(x, y) && !diagnostic_) {
+      trafficGeneration_ = favoriteRequestGeneration_.fetch_add(1) + 1;
+      trafficVisibleRequested_=false;
+      auto pendingTraffic=favoriteWorkRequested_.load();
+      if(pendingTraffic==FavoriteWork::Traffic || pendingTraffic==FavoriteWork::TrafficIncidents || pendingTraffic==FavoriteWork::TrafficProfiles)
+        favoriteWorkRequested_.compare_exchange_strong(pendingTraffic,FavoriteWork::None);
+      trafficMode_=false;
       weatherMode_ = !weatherMode_;
       weatherVisibleRequested_ = weatherMode_;
       favoritePage_ = FavoritePage::Closed;
@@ -2851,6 +3309,33 @@ class App {
     }
     if (favoritePage_ != FavoritePage::Closed) {
       handleFavoritesTap(x, y);
+      return;
+    }
+    if (trafficMode_) {
+      if (y>=104 && y<160 && x<474) {
+        const bool nextPage = x>=244;
+        if (trafficIncidentsPage_ != nextPage) { trafficIncidentsPage_=nextPage; trafficListPage_=0; }
+        requestVisibleTraffic(); redraw(); return;
+      }
+      if (y>=104 && y<160 && x>=488 && x<678 && trafficProfiles_.count>1) {
+        trafficProfile_ = (trafficProfile_ + 1) % trafficProfiles_.count;
+        traffic_ = tab5::TrafficSnapshot{}; trafficIncidents_ = tab5::TrafficIncidentSnapshot{};
+        trafficRouteExpiresAt_ = trafficIncidentExpiresAt_ = trafficRouteNextFetchAt_ = trafficIncidentNextFetchAt_ = 0;
+        trafficRouteExpired_ = trafficIncidentExpired_ = false;
+        requestTraffic(trafficIncidentsPage_); redraw(); return;
+      }
+      if (y>=104 && y<160 && x>=1020) { requestVisibleTraffic(); redraw(); return; }
+      if (tab5::pages.has(x,y)) {
+        const int count=trafficIncidentsPage_?trafficIncidents_.count:traffic_.routeCount;
+        const int pages=std::max(1,(count+4)/5); trafficListPage_=(trafficListPage_+1)%pages; redraw(); return;
+      }
+      if (tab5::automatic.has(x,y)) {
+        favoriteRequestGeneration_.fetch_add(1); trafficGeneration_=favoriteRequestGeneration_.load(); trafficMode_=false; trafficVisibleRequested_=false;
+        auto pending=favoriteWorkRequested_.load();
+        if(pending==FavoriteWork::Traffic || pending==FavoriteWork::TrafficIncidents || pending==FavoriteWork::TrafficProfiles)
+          favoriteWorkRequested_.compare_exchange_strong(pending,FavoriteWork::None);
+        refreshRequested_=true; redraw(); return;
+      }
       return;
     }
     if (weatherMode_ && jmaChartZoomed_ && weatherPage_ == WeatherPage::JmaChart) {
@@ -3104,6 +3589,8 @@ class App {
 #endif
  public:
   void begin() {
+    restartedForNetwork_ = esp_reset_reason() == ESP_RST_SW && networkRestartMarker == networkRestartSignature;
+    networkRestartMarker = 0;
     auto cfg = M5.config();
     M5.begin(cfg);
     M5.setTouchButtonHeightByRatio(100);
@@ -3112,7 +3599,9 @@ class App {
     if (d.height() > d.width())
       d.setRotation(3);
     d.setBrightness(brightness_);
-    d.fillScreen(bg);
+    drawSplash(d, restartedForNetwork_);
+    constexpr uint32_t splashDurationMs = 1000;
+    const uint32_t splashStarted = millis();
     clockLayer_.setColorDepth(16);
     clockLayer_.createSprite(222, 46);
     WiFi.setPins(GPIO_NUM_12, GPIO_NUM_13, GPIO_NUM_11, GPIO_NUM_10, GPIO_NUM_9, GPIO_NUM_8,
@@ -3136,11 +3625,37 @@ class App {
     selection_.market(board_.focus);
     if (!configured_ && !config_.wifiCount && networkTask_)
       openWifiSettings();
+    const uint32_t splashElapsed = millis() - splashStarted;
+    if (splashElapsed < splashDurationMs)
+      delay(splashDurationMs - splashElapsed);
     redraw();
   }
   void tick(uint32_t now) {
+    auto operationStarted = watchedNetworkOperation_.load();
+    if (tab5::NetworkRecovery::operationStalled(operationStarted, now) &&
+        watchedNetworkOperation_.compare_exchange_strong(operationStarted, 0))
+      restartForNetwork();
     if (rateLimitUntil_ && static_cast<int32_t>(now - rateLimitUntil_) >= 0)
       rateLimitUntil_ = 0;
+    bool trafficExpired = false;
+    if (trafficRouteExpiresAt_ && static_cast<int32_t>(now - trafficRouteExpiresAt_) >= 0) {
+      expireTrafficRoutes(true); trafficRouteExpiresAt_ = 0; trafficExpired = true;
+    }
+    if (trafficIncidentExpiresAt_ && static_cast<int32_t>(now - trafficIncidentExpiresAt_) >= 0) {
+      expireTrafficIncidents(true); trafficIncidentExpiresAt_ = 0; trafficExpired = true;
+    }
+    if (trafficExpired && trafficMode_) redraw();
+    const uint32_t trafficNextFetch = trafficIncidentsPage_ ? trafficIncidentNextFetchAt_ : trafficRouteNextFetchAt_;
+    if (trafficMode_ && trafficVisibleRequested_.load() && trafficNextFetch &&
+        static_cast<int32_t>(now - trafficNextFetch) >= 0 &&
+        favoriteWorkRequested_.load() == FavoriteWork::None &&
+        favoriteFetchInFlight_.load() == FavoriteWork::None) {
+      if (!trafficProfiles_.valid) {
+        trafficGeneration_ = favoriteRequestGeneration_.fetch_add(1) + 1;
+        favoriteWork_ = FavoriteWork::TrafficProfiles;
+        favoriteWorkRequested_ = FavoriteWork::TrafficProfiles;
+      } else requestTraffic(trafficIncidentsPage_);
+    }
     M5.update();
     updateBrightness(now);
     serviceWifiSettings();
@@ -3265,6 +3780,78 @@ class App {
           const auto favoriteResult = static_cast<FavoriteWork>(message->favoriteResultType);
           const bool favoriteResponseCurrent =
               message->favoriteGeneration == favoriteRequestGeneration_.load();
+          const auto trafficResult = static_cast<FavoriteWork>(message->favoriteResultType);
+          const bool isTrafficResult = trafficResult == FavoriteWork::Traffic ||
+              trafficResult == FavoriteWork::TrafficIncidents || trafficResult == FavoriteWork::TrafficProfiles;
+          const bool trafficResponseCurrent = isTrafficResult && trafficMode_ &&
+              trafficVisibleRequested_.load() && message->trafficGeneration == favoriteRequestGeneration_.load() &&
+              message->trafficGeneration == trafficGeneration_;
+          if (trafficResponseCurrent) {
+            uint32_t& nextFetchDeadline = trafficResult == FavoriteWork::TrafficIncidents ?
+                trafficIncidentNextFetchAt_ : trafficRouteNextFetchAt_;
+            uint32_t& expiryDeadline = trafficResult == FavoriteWork::TrafficIncidents ?
+                trafficIncidentExpiresAt_ : trafficRouteExpiresAt_;
+            if (message->trafficRetryAfter) nextFetchDeadline = now + message->trafficRetryAfter * 1000u;
+            if (message->trafficUnauthorized) {
+              traffic_ = tab5::TrafficSnapshot{};
+              trafficIncidents_ = tab5::TrafficIncidentSnapshot{};
+              trafficProfiles_ = tab5::TrafficProfiles{};
+              trafficRouteExpiresAt_ = trafficIncidentExpiresAt_ = 0;
+              trafficRouteNextFetchAt_ = trafficIncidentNextFetchAt_ = 0;
+              trafficRouteExpired_ = trafficIncidentExpired_ = false;
+              repaint = true;
+            } else if (message->hasTrafficProfiles) {
+              trafficProfiles_ = message->trafficProfiles;
+              trafficProfile_ = 0;
+              for (uint8_t i = 0; i < trafficProfiles_.count; ++i) {
+                if (!std::strcmp(trafficProfiles_.items[i].id, trafficProfiles_.defaultId)) {
+                  trafficProfile_ = i;
+                  break;
+                }
+              }
+              requestTraffic(trafficIncidentsPage_);
+            } else if (message->hasTraffic) {
+              traffic_ = message->traffic;
+              int64_t expiry = 0, next = 0; const int64_t wallNow = time(nullptr);
+              trafficRouteExpired_ = false;
+              if (traffic_.status == tab5::TrafficStatus::Disabled) {
+                nextFetchDeadline = expiryDeadline = 0;
+                for (uint8_t i=0;i<traffic_.routeCount;++i) {
+                  auto& row=traffic_.routes[i];
+                  row.durationS=row.delayS=row.affectedM=row.speedKmh=0;
+                  row.hasDuration=row.hasDelay=row.hasAffected=row.hasSpeed=false;
+                  row.fetchedAt[0]=0;
+                }
+              }
+              else {
+                const bool hasExpiry = tab5::detail::timestamp(traffic_.displayUntil, expiry) && expiry > 0;
+                const bool hasNext = tab5::detail::timestamp(traffic_.nextFetchAt, next) && next > 0;
+                expiryDeadline = hasExpiry && expiry > wallNow ? now + static_cast<uint32_t>(expiry-wallNow)*1000u : 0;
+                nextFetchDeadline = hasNext ? now + static_cast<uint32_t>(std::max<int64_t>(0,next-wallNow))*1000u : 0;
+                if ((hasExpiry && expiry <= wallNow) || !hasExpiry) expireTrafficRoutes(hasExpiry && expiry <= wallNow);
+              }
+              trafficListPage_ = 0;
+              repaint = true;
+            } else if (message->hasTrafficIncidents) {
+              trafficIncidents_ = message->trafficIncidents;
+              int64_t expiry=0,next=0; const int64_t wallNow=time(nullptr); const auto& snapshot=trafficIncidents_.common;
+              const bool hasExpiry=tab5::detail::timestamp(snapshot.displayUntil,expiry)&&expiry>0;
+              const bool hasNext=tab5::detail::timestamp(snapshot.nextFetchAt,next)&&next>0;
+              trafficIncidentExpired_=false;
+              trafficIncidentExpiresAt_=hasExpiry&&expiry>wallNow?now+static_cast<uint32_t>(expiry-wallNow)*1000u:0;
+              trafficIncidentNextFetchAt_=hasNext?now+static_cast<uint32_t>(std::max<int64_t>(0,next-wallNow))*1000u:0;
+              if(snapshot.status==tab5::TrafficStatus::Disabled) {
+                trafficIncidentExpiresAt_=trafficIncidentNextFetchAt_=0;
+                trafficIncidents_.count=0; trafficIncidents_.hasCounts=false; trafficIncidents_.truncated=false;
+                trafficIncidents_.all=trafficIncidents_.matched=trafficIncidents_.congestion=trafficIncidents_.accident=trafficIncidents_.roadClosed=0;
+                for(auto& item:trafficIncidents_.items) item=tab5::TrafficIncident{};
+              } else if((hasExpiry&&expiry<=wallNow)||!hasExpiry)
+                expireTrafficIncidents(hasExpiry&&expiry<=wallNow);
+              trafficListPage_=0;
+              repaint = true;
+            }
+            if (message->favoriteRequestResult) favoriteWork_ = FavoriteWork::None;
+          }
           if (favoriteResponseCurrent && favoriteResult == FavoriteWork::Weather) {
             if (message->hasWeather) {
               weather_ = message->weather;
@@ -3388,6 +3975,12 @@ class App {
         if (repaint && wifiSettings_.page == WifiSettings::Page::Closed)
           redraw();
       }
+    }
+    if (!touchWasDown_) {
+      if (loadingMarker() != drawnLoading_)
+        redraw();
+      else if (drawnLoading_ != LoadingMarker::None && millis() - spinnerDrawnAt_ >= 120)
+        drawLoadingMarker(millis(), false);
     }
     const bool wasPeek = selection_.mode() == tab5::Mode::Peek;
     selection_.tick(now);

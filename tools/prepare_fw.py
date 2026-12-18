@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "firmware/shared"
 DEST = ROOT / "firmware/MirubaTab5/src/generated"
-NAMES = ("Selection.hpp", "Layout.hpp", "Board.hpp")
+NAMES = ("Selection.hpp", "Layout.hpp", "Board.hpp", "NetworkRecovery.hpp", "Traffic.hpp")
 
 
 def main():

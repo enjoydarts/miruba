@@ -1,0 +1,219 @@
+#pragma once
+
+#include "Board.hpp"
+
+namespace tab5 {
+enum class TrafficStatus : uint8_t { Ok, Partial, Unavailable, Disabled };
+enum class TrafficMode : uint8_t { Live, Replay };
+enum class TrafficRouteStatus : uint8_t { Ok, Unavailable, RouteChanged, Quota, Disabled, Error };
+enum class TrafficMatch : uint8_t { Matched, Changed, Unknown };
+struct TrafficRoute {
+  char id[33]{}, roadNumber[17]{}, name[97]{}, direction[33]{}, from[97]{}, to[97]{}, fetchedAt[21]{};
+  TrafficRouteStatus status = TrafficRouteStatus::Unavailable;
+  TrafficMatch match = TrafficMatch::Unknown;
+  int32_t durationS = 0, delayS = 0, affectedM = 0, speedKmh = 0;
+  bool hasDuration = false, hasDelay = false, hasAffected = false, hasSpeed = false;
+};
+struct TrafficSnapshot {
+  bool valid = false;
+  TrafficMode mode = TrafficMode::Replay;
+  TrafficStatus status = TrafficStatus::Unavailable;
+  char profileId[33]{}, fetchedAt[21]{}, displayUntil[21]{}, nextFetchAt[21]{}, attribution[257]{};
+  TrafficRoute routes[6]{};
+  uint8_t routeCount = 0;
+};
+struct TrafficProfile { char id[33]{}, name[97]{}; };
+struct TrafficProfiles {
+  bool valid = false;
+  TrafficMode mode = TrafficMode::Replay;
+  char defaultId[33]{};
+  TrafficProfile items[8]{};
+  uint8_t count = 0;
+};
+enum class TrafficIncidentCategory : uint8_t { Accident, Congestion, Roadworks, LaneClosed, RoadClosed, Other, Unknown };
+struct TrafficIncident {
+  char id[129]{}, roadNumber[17]{}, from[97]{}, to[97]{}, direction[33]{}, lastReportAt[21]{};
+  TrafficIncidentCategory category = TrafficIncidentCategory::Unknown;
+  int32_t lengthM = 0, delayS = 0;
+  bool hasLength = false, hasDelay = false;
+};
+struct TrafficIncidentSnapshot {
+  TrafficSnapshot common{};
+  char areaId[33]{}, areaName[97]{};
+  bool hasCounts = false, truncated = false;
+  uint32_t all = 0, matched = 0, congestion = 0, accident = 0, roadClosed = 0;
+  TrafficIncident items[20]{};
+  uint8_t count = 0;
+};
+namespace traffic_detail {
+inline bool copyText(const detail::Json* value, char* output, size_t size, bool nullable = false) {
+  if (!value) return false;
+  if (value->type == detail::Json::Null) { if (nullable) output[0] = 0; return nullable; }
+  const char* text = nullptr;
+  if (!detail::text(value, text) || std::strlen(text) >= size) return false;
+  std::strcpy(output, text);
+  return true;
+}
+inline bool optionalInt(const detail::Json* value, int32_t& out, bool& present) {
+  if (!value) return false;
+  if (value->type == detail::Json::Null) { out = 0; present = false; return true; }
+  if (value->type != detail::Json::Number || value->number < 0 || value->number > INT32_MAX) return false;
+  out = static_cast<int32_t>(value->number); present = true; return true;
+}
+inline bool mode(const detail::Json& root, TrafficMode& out) {
+  const char* value = nullptr;
+  if (!detail::text(root.get("mode"), value)) return false;
+  if (!std::strcmp(value, "live")) out = TrafficMode::Live;
+  else if (!std::strcmp(value, "replay")) out = TrafficMode::Replay;
+  else return false;
+  return true;
+}
+inline bool common(const detail::Json& root, TrafficSnapshot& out) {
+  const char* value = nullptr;
+  if (!detail::text(root.get("version"), value)) {
+    const auto* version = root.get("version");
+    if (!version || version->type != detail::Json::Number || version->number != 1) return false;
+  } else if (std::strcmp(value, "1")) return false;
+  if (!detail::text(root.get("source"), value) || std::strcmp(value, "tomtom") || !mode(root, out.mode) ||
+      !copyText(root.get("profile_id"), out.profileId, sizeof(out.profileId)) ||
+      !copyText(root.get("fetched_at"), out.fetchedAt, sizeof(out.fetchedAt), true) ||
+      !copyText(root.get("display_until"), out.displayUntil, sizeof(out.displayUntil), true) ||
+      !copyText(root.get("next_fetch_at"), out.nextFetchAt, sizeof(out.nextFetchAt), true) ||
+      !copyText(root.get("attribution"), out.attribution, sizeof(out.attribution), true)) return false;
+  if (!detail::text(root.get("status"), value)) return false;
+  if (!std::strcmp(value, "ok")) out.status = TrafficStatus::Ok;
+  else if (!std::strcmp(value, "partial")) out.status = TrafficStatus::Partial;
+  else if (!std::strcmp(value, "unavailable")) out.status = TrafficStatus::Unavailable;
+  else if (!std::strcmp(value, "disabled")) out.status = TrafficStatus::Disabled;
+  else return false;
+  int64_t fetched = 0, display = 0, next = 0;
+  if ((out.fetchedAt[0] && !detail::timestamp(out.fetchedAt, fetched)) ||
+      (out.displayUntil[0] && !detail::timestamp(out.displayUntil, display)) ||
+      (out.nextFetchAt[0] && !detail::timestamp(out.nextFetchAt, next)) ||
+      (fetched && display && display < fetched)) return false;
+  if (out.status == TrafficStatus::Disabled &&
+      (out.fetchedAt[0] || out.displayUntil[0] || out.nextFetchAt[0])) return false;
+  return true;
+}
+inline bool routeStatus(const char* value, TrafficRouteStatus& out) {
+  if (!std::strcmp(value, "ok")) out = TrafficRouteStatus::Ok;
+  else if (!std::strcmp(value, "unavailable")) out = TrafficRouteStatus::Unavailable;
+  else if (!std::strcmp(value, "route_changed")) out = TrafficRouteStatus::RouteChanged;
+  else if (!std::strcmp(value, "quota")) out = TrafficRouteStatus::Quota;
+  else if (!std::strcmp(value, "disabled")) out = TrafficRouteStatus::Disabled;
+  else if (!std::strcmp(value, "error")) out = TrafficRouteStatus::Error;
+  else return false;
+  return true;
+}
+}
+inline bool decodeTraffic(const char* data, size_t size, TrafficSnapshot& result) {
+  detail::Json root; detail::Parser parser(data, size);
+  if (!parser.parse(root) || root.type != detail::Json::Object) return false;
+  TrafficSnapshot parsed; const auto* routes = root.get("routes");
+  if (!detail::exactKeys(root, {"version","source","mode","profile_id","status","fetched_at","display_until","next_fetch_at","attribution","routes"})) return false;
+  if (!traffic_detail::common(root, parsed) || !routes || routes->type != detail::Json::Array || routes->array.size() > 6) return false;
+  for (const auto& item : routes->array) {
+    using detail::exactKeys;
+    if (!exactKeys(item, {"id","road_number","name","direction","from","to","status","route_match","duration_s","delay_s","affected_length_m","incident_speed_kmh","fetched_at"})) return false;
+    TrafficRoute row; const char* value = nullptr;
+    if (!traffic_detail::copyText(item.get("id"),row.id,sizeof(row.id)) ||
+        !traffic_detail::copyText(item.get("road_number"),row.roadNumber,sizeof(row.roadNumber)) ||
+        !traffic_detail::copyText(item.get("name"),row.name,sizeof(row.name)) ||
+        !traffic_detail::copyText(item.get("direction"),row.direction,sizeof(row.direction)) ||
+        !traffic_detail::copyText(item.get("from"),row.from,sizeof(row.from)) ||
+        !traffic_detail::copyText(item.get("to"),row.to,sizeof(row.to)) ||
+        !detail::text(item.get("status"),value) || !traffic_detail::routeStatus(value,row.status) ||
+        !detail::text(item.get("route_match"),value)) return false;
+    if (!std::strcmp(value,"matched")) row.match=TrafficMatch::Matched;
+    else if (!std::strcmp(value,"changed")) row.match=TrafficMatch::Changed;
+    else if (!std::strcmp(value,"unknown")) row.match=TrafficMatch::Unknown;
+    else return false;
+    if (!traffic_detail::optionalInt(item.get("duration_s"),row.durationS,row.hasDuration) ||
+        !traffic_detail::optionalInt(item.get("delay_s"),row.delayS,row.hasDelay) ||
+        !traffic_detail::optionalInt(item.get("affected_length_m"),row.affectedM,row.hasAffected) ||
+        !traffic_detail::optionalInt(item.get("incident_speed_kmh"),row.speedKmh,row.hasSpeed) ||
+        !traffic_detail::copyText(item.get("fetched_at"),row.fetchedAt,sizeof(row.fetchedAt),true)) return false;
+    int64_t routeFetched = 0;
+    if (row.fetchedAt[0] && !detail::timestamp(row.fetchedAt, routeFetched)) return false;
+    for (uint8_t i = 0; i < parsed.routeCount; ++i)
+      if (!std::strcmp(parsed.routes[i].id, row.id)) return false;
+    if (row.status != TrafficRouteStatus::Ok || row.match != TrafficMatch::Matched)
+      row.hasDuration = row.hasDelay = row.hasAffected = row.hasSpeed = false;
+    parsed.routes[parsed.routeCount++] = row;
+  }
+  parsed.valid = true; result = parsed; return true;
+}
+inline bool decodeTrafficProfiles(const char* data,size_t size,TrafficProfiles& result) {
+  detail::Json root; detail::Parser parser(data,size);
+  if (!parser.parse(root) || root.type != detail::Json::Object) return false;
+  TrafficProfiles parsed;
+  if (!detail::exactKeys(root,{"version","mode","default_profile_id","profiles"})) return false;
+  const auto* version = root.get("version");
+  if (!version || version->type != detail::Json::Number || version->number != 1) return false;
+  if (!traffic_detail::mode(root,parsed.mode) || !traffic_detail::copyText(root.get("default_profile_id"),parsed.defaultId,sizeof(parsed.defaultId))) return false;
+  const auto* profiles=root.get("profiles");
+  if (!profiles || profiles->type!=detail::Json::Array || profiles->array.empty() || profiles->array.size()>8) return false;
+  bool found=false;
+  for(const auto& item:profiles->array) {
+    if(!detail::exactKeys(item,{"id","name"})) return false;
+    auto& profile=parsed.items[parsed.count++];
+    if(!traffic_detail::copyText(item.get("id"),profile.id,sizeof(profile.id)) || !traffic_detail::copyText(item.get("name"),profile.name,sizeof(profile.name))) return false;
+    for (uint8_t i = 0; i + 1 < parsed.count; ++i)
+      if (!std::strcmp(parsed.items[i].id, profile.id)) return false;
+    found |= std::strcmp(profile.id,parsed.defaultId)==0;
+  }
+  if(!found) return false;
+  parsed.valid=true; result=parsed; return true;
+}
+inline bool decodeTrafficIncidents(const char* data,size_t size,TrafficIncidentSnapshot& result) {
+  detail::Json root; detail::Parser parser(data,size);
+  if(!parser.parse(root)||root.type!=detail::Json::Object) return false;
+  TrafficIncidentSnapshot parsed;
+  if(!detail::exactKeys(root,{"version","source","mode","profile_id","status","fetched_at","display_until","next_fetch_at","attribution","area_id","area_name","counts","items","truncated"})) return false;
+  if(!traffic_detail::common(root,parsed.common) ||
+     !traffic_detail::copyText(root.get("area_id"),parsed.areaId,sizeof(parsed.areaId),true) ||
+     !traffic_detail::copyText(root.get("area_name"),parsed.areaName,sizeof(parsed.areaName),true)) return false;
+  const auto* counts=root.get("counts");
+  if(!counts) return false;
+  if(counts->type==detail::Json::Object) {
+    auto readCount=[&](const char* key,uint32_t& out) {
+      int32_t value=0; bool present=false;
+      if(!traffic_detail::optionalInt(counts->get(key),value,present)||!present) return false;
+      out=static_cast<uint32_t>(value); return true;
+    };
+    if(!readCount("all",parsed.all)||!readCount("matched",parsed.matched)||
+       !readCount("congestion",parsed.congestion)||!readCount("accident",parsed.accident)||
+       !readCount("road_closed",parsed.roadClosed)) return false;
+    parsed.hasCounts=true;
+  } else if(counts->type!=detail::Json::Null) return false;
+  const auto* items=root.get("items"); const auto* truncated=root.get("truncated");
+  if(!items||items->type!=detail::Json::Array||items->array.size()>20||!truncated||truncated->type!=detail::Json::Bool) return false;
+  parsed.truncated=truncated->boolean;
+  for(const auto& item:items->array) {
+    if(!detail::exactKeys(item,{"id","category","road_number","from","to","direction","length_m","delay_s","last_report_at"})) return false;
+    auto& row=parsed.items[parsed.count++]; const char* category=nullptr;
+    if(!traffic_detail::copyText(item.get("id"),row.id,sizeof(row.id))||
+       !detail::text(item.get("category"),category)||
+       !traffic_detail::copyText(item.get("road_number"),row.roadNumber,sizeof(row.roadNumber),true)||
+       !traffic_detail::copyText(item.get("from"),row.from,sizeof(row.from),true)||
+       !traffic_detail::copyText(item.get("to"),row.to,sizeof(row.to),true)||
+       !traffic_detail::copyText(item.get("direction"),row.direction,sizeof(row.direction),true)||
+       !traffic_detail::optionalInt(item.get("length_m"),row.lengthM,row.hasLength)||
+       !traffic_detail::optionalInt(item.get("delay_s"),row.delayS,row.hasDelay)||
+       !traffic_detail::copyText(item.get("last_report_at"),row.lastReportAt,sizeof(row.lastReportAt),true)) return false;
+    int64_t reportAt = 0;
+    if (row.lastReportAt[0] && !detail::timestamp(row.lastReportAt, reportAt)) return false;
+    for (uint8_t i = 0; i + 1 < parsed.count; ++i)
+      if (!std::strcmp(parsed.items[i].id, row.id)) return false;
+    if(!std::strcmp(category,"accident")) row.category=TrafficIncidentCategory::Accident;
+    else if(!std::strcmp(category,"congestion")) row.category=TrafficIncidentCategory::Congestion;
+    else if(!std::strcmp(category,"roadworks")) row.category=TrafficIncidentCategory::Roadworks;
+    else if(!std::strcmp(category,"lane_closed")) row.category=TrafficIncidentCategory::LaneClosed;
+    else if(!std::strcmp(category,"road_closed")) row.category=TrafficIncidentCategory::RoadClosed;
+    else if(!std::strcmp(category,"other")) row.category=TrafficIncidentCategory::Other;
+    else if(!std::strcmp(category,"unknown")) row.category=TrafficIncidentCategory::Unknown;
+    else return false;
+  }
+  parsed.common.valid=true; result=parsed; return true;
+}
+}

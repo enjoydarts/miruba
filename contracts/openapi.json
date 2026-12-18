@@ -592,6 +592,273 @@
           }
         }
       }
+    },
+    "/v1/traffic": {
+      "get": {
+        "operationId": "getTraffic",
+        "summary": "Read registered directional road routes",
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "profile",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+            },
+            "description": "One configured profile ID. Defaults to the configured profile."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Snapshot or explicit unavailable/disabled state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrafficSnapshot"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Device is not authorized for traffic",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown profile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Request or traffic interval limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 86400
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/traffic/incidents": {
+      "get": {
+        "operationId": "getTrafficIncidents",
+        "summary": "Read present traffic incidents in the selected configured area",
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "profile",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+            },
+            "description": "One configured profile ID. Defaults to the configured profile."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Snapshot or explicit unavailable/disabled state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrafficIncidents"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Device is not authorized for traffic",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown profile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Request or traffic interval limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 86400
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/traffic/profiles": {
+      "get": {
+        "operationId": "getTrafficProfiles",
+        "summary": "List the permitted configured profiles",
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Snapshot or explicit unavailable/disabled state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrafficProfiles"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Device is not authorized for traffic",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown profile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Request or traffic interval limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 86400
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1537,6 +1804,521 @@
           "daily",
           "jma",
           "metrics"
+        ],
+        "additionalProperties": false
+      },
+      "TrafficRoute": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+          },
+          "road_number": {
+            "type": "string",
+            "maxLength": 16,
+            "minLength": 1
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 96,
+            "minLength": 1
+          },
+          "direction": {
+            "type": "string",
+            "maxLength": 32,
+            "minLength": 1
+          },
+          "from": {
+            "type": "string",
+            "maxLength": 96,
+            "minLength": 1
+          },
+          "to": {
+            "type": "string",
+            "maxLength": 96,
+            "minLength": 1
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "unavailable",
+              "route_changed",
+              "quota",
+              "disabled",
+              "error"
+            ]
+          },
+          "route_match": {
+            "type": "string",
+            "enum": [
+              "matched",
+              "changed",
+              "unknown"
+            ]
+          },
+          "duration_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "delay_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "affected_length_m": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "incident_speed_kmh": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "fetched_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+          }
+        },
+        "required": [
+          "id",
+          "road_number",
+          "name",
+          "direction",
+          "from",
+          "to",
+          "status",
+          "route_match",
+          "duration_s",
+          "delay_s",
+          "affected_length_m",
+          "incident_speed_kmh",
+          "fetched_at"
+        ],
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "route_match": {
+                  "enum": [
+                    "changed",
+                    "unknown"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "duration_s": {
+                  "type": "null"
+                },
+                "delay_s": {
+                  "type": "null"
+                },
+                "affected_length_m": {
+                  "type": "null"
+                },
+                "incident_speed_kmh": {
+                  "type": "null"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "TrafficSnapshot": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "const": 1
+          },
+          "source": {
+            "const": "tomtom"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "live",
+              "replay"
+            ]
+          },
+          "profile_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "partial",
+              "unavailable",
+              "disabled"
+            ]
+          },
+          "fetched_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+          },
+          "display_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+          },
+          "next_fetch_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+          },
+          "attribution": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 256,
+            "minLength": 1
+          },
+          "routes": {
+            "type": "array",
+            "maxItems": 6,
+            "items": {
+              "$ref": "#/components/schemas/TrafficRoute"
+            }
+          }
+        },
+        "required": [
+          "version",
+          "source",
+          "mode",
+          "profile_id",
+          "status",
+          "fetched_at",
+          "display_until",
+          "next_fetch_at",
+          "attribution",
+          "routes"
+        ],
+        "additionalProperties": false
+      },
+      "TrafficIncident": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "accident",
+              "congestion",
+              "roadworks",
+              "lane_closed",
+              "road_closed",
+              "other",
+              "unknown"
+            ]
+          },
+          "road_number": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 16,
+            "minLength": 1
+          },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 96,
+            "minLength": 1
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 96,
+            "minLength": 1
+          },
+          "direction": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 32,
+            "minLength": 1
+          },
+          "length_m": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "delay_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "last_report_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+          }
+        },
+        "required": [
+          "id",
+          "category",
+          "road_number",
+          "from",
+          "to",
+          "direction",
+          "length_m",
+          "delay_s",
+          "last_report_at"
+        ],
+        "additionalProperties": false
+      },
+      "TrafficIncidentCounts": {
+        "type": "object",
+        "properties": {
+          "all": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "matched": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "congestion": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "accident": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "road_closed": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          }
+        },
+        "required": [
+          "all",
+          "matched",
+          "congestion",
+          "accident",
+          "road_closed"
+        ],
+        "additionalProperties": false
+      },
+      "TrafficIncidents": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "const": 1
+          },
+          "source": {
+            "const": "tomtom"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "live",
+              "replay"
+            ]
+          },
+          "profile_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "partial",
+              "unavailable",
+              "disabled"
+            ]
+          },
+          "fetched_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+          },
+          "display_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+          },
+          "next_fetch_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+          },
+          "attribution": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 256,
+            "minLength": 1
+          },
+          "area_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 32,
+            "minLength": 1
+          },
+          "area_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 96,
+            "minLength": 1
+          },
+          "counts": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TrafficIncidentCounts"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "items": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "$ref": "#/components/schemas/TrafficIncident"
+            }
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "version",
+          "source",
+          "mode",
+          "profile_id",
+          "status",
+          "fetched_at",
+          "display_until",
+          "next_fetch_at",
+          "attribution",
+          "area_id",
+          "area_name",
+          "counts",
+          "items",
+          "truncated"
+        ],
+        "additionalProperties": false
+      },
+      "TrafficProfiles": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "const": 1
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "live",
+              "replay"
+            ]
+          },
+          "default_profile_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+          },
+          "profiles": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+                },
+                "name": {
+                  "type": "string",
+                  "maxLength": 96,
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "id",
+                "name"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "version",
+          "mode",
+          "default_profile_id",
+          "profiles"
         ],
         "additionalProperties": false
       }

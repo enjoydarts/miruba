@@ -7,7 +7,7 @@ const weatherTtlSeconds = 600;
 const noDataTtlSeconds = 120;
 const maxProviderBytes = 64 * 1024;
 
-interface WeatherLocation {
+export interface WeatherLocation {
   latitude: number;
   longitude: number;
   label: string | null;
@@ -216,7 +216,7 @@ function replayDetailedWeather(): DetailedWeatherResult {
   } };
 }
 
-function locationOrigin(raw: string | undefined): URL | null {
+export function locationOrigin(raw: string | undefined): URL | null {
   if (!raw || raw.length > 256) return null;
   try {
     const origin = new URL(raw);
@@ -228,7 +228,7 @@ function locationOrigin(raw: string | undefined): URL | null {
   }
 }
 
-async function readLocation(origin: URL, token: string, fetcher: typeof fetch): Promise<WeatherLocation | null> {
+export async function readLocation(origin: URL, token: string, fetcher: typeof fetch = fetch): Promise<WeatherLocation | null> {
   try {
     const response = await fetcher(new URL("/v1/location", origin), {
       headers: { Accept: "application/json", Authorization: `Bearer ${token}` },

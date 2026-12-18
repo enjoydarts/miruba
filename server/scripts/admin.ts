@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { open, unlink } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { replayNames } from "../src/board.ts";
 import { runScheduled, planScheduledJobs } from "../src/scheduler.ts";
 import type { Env } from "../src/env.ts";
@@ -8,12 +9,14 @@ import { resolve } from "node:path";
 import type { D1Database } from "../src/database.ts";
 import { LIVE_LOCAL_ID, REPLAY_ID, withLocalD1 } from "./local-d1.ts";
 import type { Mode } from "./local-d1.ts";
+import { trafficConfigStatus } from "../src/traffic.ts";
+import { clearTrafficDisabled, trafficBudgetStatus } from "../src/traffic-budget.ts";
 
 type Args = { positional: string[]; options: Map<string, string | true> };
 
 function parse(argv: string[]): Args {
   const positional: string[] = [], options = new Map<string, string | true>();
-  const accepted = new Set(["help", "mode", "label", "id", "dry-run", "due", "output"]);
+  const accepted = new Set(["help", "mode", "label", "id", "dry-run", "due", "output", "api"]);
   for (let i = 0; i < argv.length; i++) {
     const value = argv[i]!;
     if (!value.startsWith("--")) { positional.push(value); continue; }
@@ -59,6 +62,31 @@ function localConfig(mode: Mode) {
   }
   return config;
 }
+
+function localTrafficConfig(mode: Mode): Omit<Env, "DB"> {
+  return {
+    MARKET_MODE: mode,
+    TRAFFIC_ENABLED: mode === "live" ? process.env.TRAFFIC_ENABLED ?? "false" : "false",
+    TRAFFIC_DEVICE_ID: process.env.TRAFFIC_DEVICE_ID,
+    TRAFFIC_LICENSE_CONFIRMED: process.env.TRAFFIC_LICENSE_CONFIRMED ?? "false",
+    TOMTOM_API_KEY: process.env.TOMTOM_API_KEY,
+    TRAFFIC_ATTRIBUTION: process.env.TRAFFIC_ATTRIBUTION,
+    TRAFFIC_PROFILE: process.env.TRAFFIC_PROFILE ?? "kanto",
+    TRAFFIC_ROUTE_INTERVAL_S: process.env.TRAFFIC_ROUTE_INTERVAL_S ?? "900",
+    TRAFFIC_INCIDENTS_ENABLED: process.env.TRAFFIC_INCIDENTS_ENABLED ?? "false",
+    TRAFFIC_INCIDENT_INTERVAL_S: process.env.TRAFFIC_INCIDENT_INTERVAL_S ?? "1800",
+    TRAFFIC_INCIDENT_15M_CONFIRMED: process.env.TRAFFIC_INCIDENT_15M_CONFIRMED ?? "false",
+    TRAFFIC_ROUTING_MONTHLY_LIMIT: process.env.TRAFFIC_ROUTING_MONTHLY_LIMIT ?? "0",
+    TRAFFIC_INCIDENT_MONTHLY_LIMIT: process.env.TRAFFIC_INCIDENT_MONTHLY_LIMIT ?? "0",
+    TRAFFIC_DISPLAY_MAX_AGE_S: process.env.TRAFFIC_DISPLAY_MAX_AGE_S,
+    TRAFFIC_REPLAY: process.env.TRAFFIC_REPLAY ?? "mixed",
+    TRAFFIC_LOCATION_MODE: process.env.TRAFFIC_LOCATION_MODE ?? "nearby",
+    TRAFFIC_NEARBY_RADIUS_KM: process.env.TRAFFIC_NEARBY_RADIUS_KM ?? "30",
+    TRAFFIC_LOCATION_MAX_AGE_S: process.env.TRAFFIC_LOCATION_MAX_AGE_S ?? "1800",
+    VISTINK_LOCATION_ORIGIN: process.env.VISTINK_LOCATION_ORIGIN,
+    VISTINK_LOCATION_READ_TOKEN: process.env.VISTINK_LOCATION_READ_TOKEN,
+  };
+}
 function usage(): never {
   console.log(`Miruba local admin (never targets remote resources)
 
@@ -71,6 +99,7 @@ Usage:
   npm run admin -- sync --dry-run [--mode replay|live]
   npm run admin -- sync --due --mode live
   npm run admin -- status [--mode replay|live]
+  npm run admin -- traffic resume --api routing|incidents --mode live
 
 Live mode here means the local live simulation only. Remote D1 is never selected by this tool.`);
   process.exit(0);
@@ -87,6 +116,11 @@ async function main(): Promise<void> {
   if (args.options.has("help") || args.positional.length === 0) usage();
   const [command, subcommand] = args.positional;
   const mode = modeFrom(args);
+  // The local live secret file is ignored by Git and is not loaded for replay commands.
+  if (mode === "live" && ["check-config", "status"].includes(command ?? "")) {
+    const localSecrets = resolve(".dev.vars.live");
+    if (existsSync(localSecrets)) process.loadEnvFile(localSecrets);
+  }
   if (command === "devices" && subcommand === "prepare") {
     const label = args.options.get("label"), output = args.options.get("output");
     if (typeof label !== "string" || !label.trim() || label.length > 80) fail("devices prepare requires --label with 1-80 characters");
@@ -138,9 +172,19 @@ async function main(): Promise<void> {
   }
   await withLocalD1(mode, async db => {
     await requireSchema(db, mode);
+    if (command === "traffic" && subcommand === "resume") {
+      const api = args.options.get("api");
+      if (mode !== "live" || (api !== "routing" && api !== "incidents"))
+        fail("Traffic resume requires --mode live (local) and --api routing|incidents");
+      await clearTrafficDisabled(db, api);
+      console.log(JSON.stringify({ mode, target: "local", api, resumed: true }));
+      return;
+    }
     if (command === "check-config") {
       const config = localConfig(mode);
-      console.log(JSON.stringify({ ok: true, mode, target: "local", d1: "migrated", marketSchedule: config.MARKET_SCHEDULE, secretsPresent: mode === "live" ? { EODHD_API_TOKEN: !!config.EODHD_API_TOKEN, JQUANTS_API_KEY: !!config.JQUANTS_API_KEY } : {} }, null, 2));
+      const traffic = trafficConfigStatus(localTrafficConfig(mode));
+      if (!traffic.valid) fail(`Traffic configuration is invalid: ${traffic.reason ?? "check traffic settings"}`);
+      console.log(JSON.stringify({ ok: true, mode, target: "local", d1: "migrated", marketSchedule: config.MARKET_SCHEDULE, traffic, secretsPresent: mode === "live" ? { EODHD_API_TOKEN: !!config.EODHD_API_TOKEN, JQUANTS_API_KEY: !!config.JQUANTS_API_KEY, TOMTOM_API_KEY: !!process.env.TOMTOM_API_KEY } : {} }, null, 2));
       return;
     }
     if (command === "devices" && subcommand === "add") {
@@ -170,13 +214,16 @@ async function main(): Promise<void> {
       return;
     }
     if (command === "status") {
-      const [devices, board, budget, ingest] = await Promise.all([
+      const trafficConfig = localTrafficConfig(mode);
+      const [devices, board, budget, ingest, trafficBudget] = await Promise.all([
         db.prepare("SELECT COUNT(*) AS total, SUM(CASE WHEN revoked_s IS NULL THEN 1 ELSE 0 END) AS active FROM devices").first(),
         db.prepare("SELECT generation,generated_s FROM board_state WHERE singleton=1").first(),
         db.prepare("SELECT provider,day_utc,used FROM budget ORDER BY day_utc DESC,provider").all(),
         db.prepare("SELECT provider,dataset,symbol,last_try_s,last_ok_s,next_try_s,failures,error_code FROM ingest_state ORDER BY provider,dataset,symbol").all(),
+        trafficBudgetStatus(db, Math.floor(Date.now() / 1000), Number(trafficConfig.TRAFFIC_ROUTING_MONTHLY_LIMIT), Number(trafficConfig.TRAFFIC_INCIDENT_MONTHLY_LIMIT)),
       ]);
-      console.log(JSON.stringify({ mode, target: "local", devices, board, budget: budget.results, ingest: ingest.results }, null, 2));
+      console.log(JSON.stringify({ mode, target: "local", devices, board, budget: budget.results, ingest: ingest.results,
+        traffic: { configuration: trafficConfigStatus(trafficConfig), budget: trafficBudget } }, null, 2));
       return;
     }
     fail("unknown admin command; run npm run admin -- --help");

@@ -61,7 +61,7 @@
 <text x='772' y='552' font-size='24' font-weight='600' fill='#f0f5ff' text-anchor='start'>VIX</text>
 <text x='772' y='586' font-size='19' font-weight='500' fill='#a4b6cc' text-anchor='start'>12/10  終値</text>
 <text x='1099' y='570' font-size='31' font-weight='600' fill='#f0f5ff' text-anchor='end'>18.92</text>
-<text x='1237' y='570' font-size='26' font-weight='600' fill='#ff907f' text-anchor='end'>-1.58%</text>
+<text x='1237' y='570' font-size='26' font-weight='600' fill='#64e4b6' text-anchor='end'>-1.58%</text>
 <rect x='24' y='640' width='144' height='64' rx='12' fill='#b9dcf7'/>
 <text x='96' y='681' font-size='23' font-weight='600' fill='#091523' text-anchor='middle'>自動</text>
 <rect x='176' y='640' width='104' height='64' rx='12' fill='#b9dcf7'/>

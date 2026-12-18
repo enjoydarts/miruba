@@ -30,6 +30,8 @@ export function planJobs(nowMs: number, schedule: string, extraUS: boolean, cal:
   }
   if (schedule !== "active") return jobs;
   if (isTradingDate(cal, "JP", jp.day) && now.getUTCMinutes() % 15 === 0 && ((jpMinute >= 9 * 60 + 15 && jpMinute <= 11 * 60 + 30) || (jpMinute >= 12 * 60 + 45 && jpMinute <= 15 * 60 + 30))) add("delayed", ["N225"]);
+  // Wait 15 minutes for EODHD's close update, then allow a five-minute buffer.
+  if (isTradingDate(cal, "JP", jp.day) && jpMinute === 11 * 60 + 50) add("delayed", ["N225"]);
   if (isTradingDate(cal, "JP", jp.day) && jpMinute === 15 * 60 + 55) add("delayed", ["N225"]);
   if (isTradingDate(cal, "US", us.day) && now.getUTCMinutes() % 15 === 0 && usMinute >= 9 * 60 + 45 && usMinute <= marketCloseMinute(cal, "US", us.day) && (usMinute - (9 * 60 + 45)) % 15 === 0) add("delayed", [...usBase, ...(extraUS ? usExtra : [])]);
   if (isTradingDate(cal, "US", us.day) && usMinute === marketCloseMinute(cal, "US", us.day) + 30) add("delayed", [...usBase, ...(extraUS ? usExtra : [])]);

@@ -36,4 +36,16 @@ describe("market precision and planning", () => {
     const closed = planJobs(Date.parse("2026-06-01T09:30:00Z"), "daily", false, { ...calendar, JP: { ...calendar.JP, closed: [...calendar.JP.closed, "2026-06-01"] } });
     expect(closed).toEqual([]);
   });
+
+  it("keeps the 11:30 quote slot and adds one 11:50 lunch refresh on JP trading days", () => {
+    const at1130 = planJobs(Date.parse("2026-06-02T02:30:00Z"), "active", false, calendar);
+    const at1150 = planJobs(Date.parse("2026-06-02T02:50:00Z"), "active", false, calendar);
+    const dailyAt1150 = planJobs(Date.parse("2026-06-02T02:50:00Z"), "daily", false, calendar);
+    const closed = planJobs(Date.parse("2026-06-06T02:50:00Z"), "active", false, calendar);
+
+    expect(at1130.filter(job => job.symbol === "N225" && job.dataset === "delayed")).toHaveLength(1);
+    expect(at1150.filter(job => job.symbol === "N225" && job.dataset === "delayed")).toHaveLength(1);
+    expect(dailyAt1150.filter(job => job.symbol === "N225" && job.dataset === "delayed")).toHaveLength(0);
+    expect(closed.filter(job => job.symbol === "N225" && job.dataset === "delayed")).toHaveLength(0);
+  });
 });

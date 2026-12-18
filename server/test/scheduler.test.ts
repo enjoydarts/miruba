@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { env } from "cloudflare:test";
 import { runScheduled } from "../src/scheduler.ts";
+import { readBoardCache } from "../src/database.ts";
 import type { D1Database } from "../src/database.ts";
+import { liveBoard } from "../src/board.ts";
 const testDB = (env as unknown as { DB: D1Database }).DB;
 
 describe("scheduled market sync", () => {
@@ -12,6 +14,7 @@ describe("scheduled market sync", () => {
       testDB.prepare("DELETE FROM ingest_state"),
       testDB.prepare("DELETE FROM provider_state"),
       testDB.prepare("DELETE FROM bars"),
+      testDB.prepare("DELETE FROM quotes"),
       testDB.prepare("UPDATE board_state SET generated_s=0 WHERE singleton=1"),
     ]);
   });
@@ -20,6 +23,42 @@ describe("scheduled market sync", () => {
     const result = await runScheduled({ DB: testDB, MARKET_MODE: "replay" }, Date.parse("2026-06-07T12:00:00Z"), upstream as typeof fetch, () => Date.parse("2026-06-07T12:00:00Z"));
     expect(result).toEqual({ jobs: 0, sent: 0, succeeded: 0 });
     expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("refreshes N225 with the 11:30 observation during the lunch break", async () => {
+    const db = testDB;
+    const at1130 = Date.parse("2026-06-02T02:30:00Z");
+    const at1150 = Date.parse("2026-06-02T02:50:00Z");
+    const observations = [
+      { timestamp: Math.floor(Date.parse("2026-06-02T02:15:00Z") / 1000), close: "58081.1914" },
+      { timestamp: Math.floor(Date.parse("2026-06-02T02:30:00Z") / 1000), close: "58300.68" },
+    ];
+    for (const symbol of ["N225", "TOPX", "GSPC", "IXIC", "SOX", "VIX", "USDJPY"]) {
+      await db.prepare(`INSERT INTO bars(symbol,trading_day,close_e4,source,fetched_s) VALUES(?,'2026-06-01',579000000,'eodhd',?)`)
+        .bind(symbol, Math.floor(at1130 / 1000) - 100).run();
+    }
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      if (!String(input).includes("/real-time/N225.INDX")) return Response.json([]);
+      const observation = observations.shift();
+      if (!observation) throw new Error("unexpected extra quote request");
+      return Response.json({ code: "N225.INDX", ...observation, previousClose: "57900" });
+    });
+    const options = { DB: db, MARKET_MODE: "live", MARKET_SCHEDULE: "active", MARKET_EOD_UNITS_DAY: "20", EODHD_API_TOKEN: "fixture" };
+
+    await runScheduled(options, at1130, fetcher as typeof fetch, () => at1130);
+    const first = await readBoardCache(db);
+    expect(first?.cache.quotes.find(quote => quote.symbol === "N225")?.price_e4).toBe(580_811_914);
+
+    await runScheduled(options, at1150, fetcher as typeof fetch, () => at1150);
+    const refreshed = await readBoardCache(db);
+    expect(fetcher.mock.calls.filter(([input]) => String(input).includes("/real-time/N225.INDX"))).toHaveLength(2);
+    expect(refreshed?.cache.quotes.find(quote => quote.symbol === "N225")).toMatchObject({
+      asof_s: Math.floor(Date.parse("2026-06-02T02:30:00Z") / 1000),
+      price_e4: 583_006_800,
+    });
+    const board = liveBoard(refreshed!.cache, refreshed!.generation, options, Date.parse("2026-06-02T02:55:00Z"));
+    expect(board.jp.phase).toBe("break");
+    expect(board.quotes.find(quote => quote.id === "N225")).toMatchObject({ kind: "delayed", quality: "ok", price_e4: 583_006_800 });
   });
 
   it("reserves each same-minute request once under ten concurrent Cron deliveries", async () => {

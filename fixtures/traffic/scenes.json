@@ -1,0 +1,49 @@
+{
+  "mixed": {
+    "routes": [
+      { "status": "ok", "duration_s": 5880, "delay_s": 1440, "affected_length_m": 12400 },
+      { "status": "ok", "duration_s": 3120, "delay_s": 0, "affected_length_m": 0 },
+      { "status": "ok", "duration_s": 780, "delay_s": 120, "affected_length_m": 900 },
+      { "status": "unavailable", "duration_s": null, "delay_s": null, "affected_length_m": null },
+      { "status": "route_changed", "duration_s": null, "delay_s": null, "affected_length_m": null }
+    ],
+    "incidents": [
+      { "id": "sample-accident-1", "category": "accident", "road_number": "E1", "from": "東京IC", "to": "御殿場IC", "direction": "下り", "length_m": 1200, "delay_s": 600 },
+      { "id": "sample-lane-closure-1", "category": "lane_closed", "road_number": "E1A", "from": "御殿場JCT", "to": "新静岡IC", "direction": "下り", "length_m": 800, "delay_s": 0 },
+      { "id": "sample-road-closure-1", "category": "road_closed", "road_number": "E6", "from": "流山IC", "to": "三郷JCT", "direction": "上り", "length_m": 500, "delay_s": null },
+      { "id": "sample-unknown-1", "category": "unknown", "road_number": null, "from": null, "to": null, "direction": null, "length_m": null, "delay_s": null },
+      { "id": "sample-congestion-1", "category": "congestion", "road_number": "C3", "from": "草加IC", "to": "川口JCT", "direction": "方向不明", "length_m": 4200, "delay_s": 480 },
+      { "id": "sample-roadworks-1", "category": "roadworks", "road_number": "E4", "from": "岩槻IC", "to": "久喜IC", "direction": "下り", "length_m": 2500, "delay_s": 180 }
+    ]
+  },
+  "clear": {
+    "routes": [
+      { "status": "ok", "duration_s": 5880, "delay_s": 0, "affected_length_m": 0 },
+      { "status": "ok", "duration_s": 3120, "delay_s": 0, "affected_length_m": 0 },
+      { "status": "ok", "duration_s": 780, "delay_s": 0, "affected_length_m": 0 },
+      { "status": "ok", "duration_s": 420, "delay_s": 0, "affected_length_m": 0 },
+      { "status": "ok", "duration_s": 1560, "delay_s": 0, "affected_length_m": 0 }
+    ],
+    "incidents": []
+  },
+  "unavailable": {
+    "routes": [
+      { "status": "unavailable", "duration_s": null, "delay_s": null, "affected_length_m": null },
+      { "status": "unavailable", "duration_s": null, "delay_s": null, "affected_length_m": null },
+      { "status": "unavailable", "duration_s": null, "delay_s": null, "affected_length_m": null },
+      { "status": "unavailable", "duration_s": null, "delay_s": null, "affected_length_m": null },
+      { "status": "unavailable", "duration_s": null, "delay_s": null, "affected_length_m": null }
+    ],
+    "incidents": []
+  },
+  "changed": {
+    "routes": [
+      { "status": "route_changed", "duration_s": null, "delay_s": null, "affected_length_m": null },
+      { "status": "route_changed", "duration_s": null, "delay_s": null, "affected_length_m": null },
+      { "status": "route_changed", "duration_s": null, "delay_s": null, "affected_length_m": null },
+      { "status": "route_changed", "duration_s": null, "delay_s": null, "affected_length_m": null },
+      { "status": "route_changed", "duration_s": null, "delay_s": null, "affected_length_m": null }
+    ],
+    "incidents": []
+  }
+}

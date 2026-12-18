@@ -5,7 +5,7 @@ import tokyo from "../../fixtures/board/tokyo.json" with { type: "json" };
 import us from "../../fixtures/board/us.json" with { type: "json" };
 import weekend from "../../fixtures/board/weekend.json" with { type: "json" };
 import symbols from "../../config/symbols.json" with { type: "json" };
-import { calendar, isTradingDate, previousTradingDay, session } from "./calendar.ts";
+import { calendar, isTradingDate, localTimeToMs, previousTradingDay, session } from "./calendar.ts";
 import { readBoardCache } from "./database.ts";
 import type { BoardCache } from "./database.ts";
 import type { Env } from "./env.ts";
@@ -75,7 +75,21 @@ function delayedStale(market: Market, asOf: number, now: number, env: Env): bool
     const weekday = new Date(now).getUTCDay();
     return env.MARKET_SCHEDULE === "active" && weekday > 0 && weekday < 6 && now - asOf > 75 * 60000;
   }
-  return session(calendar, market, now).state === "open" && now - asOf > 45 * 60000;
+  if (session(calendar, market, now).state !== "open") return false;
+  const age = market === "JP" ? japaneseTradingAge(asOf, now) : now - asOf;
+  return age > 45 * 60000;
+}
+
+function japaneseTradingAge(asOf: number, now: number): number {
+  const observed = exchangeDate("JP", asOf);
+  const current = exchangeDate("JP", now);
+  if (observed.day !== current.day || current.minute < 12 * 60 + 30 || observed.minute >= 12 * 60 + 30) {
+    return now - asOf;
+  }
+  const breakStart = localTimeToMs(current.day, "11:30", calendar.JP.tz);
+  const breakEnd = localTimeToMs(current.day, "12:30", calendar.JP.tz);
+  const overlap = Math.max(0, Math.min(now, breakEnd) - Math.max(asOf, breakStart));
+  return now - asOf - overlap;
 }
 
 function quote(id: string, market: Market, bars: Bar[], raw: Delayed | undefined, states: State[], now: number, env: Env, vixUnchanged: number) {

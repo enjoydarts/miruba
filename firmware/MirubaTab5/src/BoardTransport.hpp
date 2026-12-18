@@ -1,5 +1,7 @@
 #pragma once
 
+#include "FirmwareVersion.hpp"
+
 #include "ConfigStore.hpp"
 
 #include <Arduino.h>
@@ -152,7 +154,7 @@ inline FetchResult fetchApi(const DeviceConfig& config, const char* path, esp_ht
                           esp_http_client_set_header(client, "Accept-Encoding", "identity") == ESP_OK &&
                           esp_http_client_set_header(client, "Accept",
                               contentMode == transport::ContentMode::Png ? "image/png" : "application/json") == ESP_OK &&
-                          esp_http_client_set_header(client, "X-Tab5-Firmware", "0.1.0") == ESP_OK;
+                          esp_http_client_set_header(client, "X-Tab5-Firmware", firmwareVersion) == ESP_OK;
   volatile char* sensitive = authorization;
   for (size_t i = 0; i < sizeof authorization; ++i) sensitive[i] = '\0';
 

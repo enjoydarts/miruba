@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "default_profile_id": "kanto",
+  "profiles": [
+    {
+      "id": "kanto",
+      "name": "関東",
+      "routes": [
+        { "id": "e1-down", "road_number": "E1", "name": "東名高速", "direction": "下り", "from": "東京IC", "to": "御殿場IC", "verified": false, "source": null, "verification": null, "corridor": [], "origin": null, "destination": null, "waypoints": [] },
+        { "id": "e1a-down", "road_number": "E1A", "name": "新東名高速", "direction": "下り", "from": "御殿場JCT", "to": "新静岡IC", "verified": false, "source": null, "verification": null, "corridor": [], "origin": null, "destination": null, "waypoints": [] },
+        { "id": "e6-up", "road_number": "E6", "name": "常磐道", "direction": "上り", "from": "流山IC", "to": "三郷JCT", "verified": false, "source": null, "verification": null, "corridor": [], "origin": null, "destination": null, "waypoints": [] },
+        { "id": "c3-loop", "road_number": "C3", "name": "東京外環道", "direction": "方向不明", "from": "草加IC", "to": "川口JCT", "verified": false, "source": null, "verification": null, "corridor": [], "origin": null, "destination": null, "waypoints": [] },
+        { "id": "e4-down", "road_number": "E4", "name": "東北道", "direction": "下り", "from": "岩槻IC", "to": "久喜IC", "verified": false, "source": null, "verification": null, "corridor": [], "origin": null, "destination": null, "waypoints": [] }
+      ],
+      "area": { "id": "kanto", "name": "関東", "bbox": null, "verified": false }
+    }
+  ]
+}

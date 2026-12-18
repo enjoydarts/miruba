@@ -111,8 +111,16 @@ The A164 keyboard is also supported in the keyboard-enabled firmware build. On t
 
 For local input diagnostics, connect USB and open the serial monitor at 115200 baud. Send the ASCII command `INPUT_STATUS` followed by a newline. The `TAB5 INPUT` response reports touch and keyboard availability and event counts, the current Wi-Fi page, and the scanned and supported network counts. It includes the last touch coordinates from the Wi-Fi list and the keyboard's mode and queue depth. The query omits touch coordinates from the password screen, key values, SSIDs, passphrases, and tokens. Close the monitor before running another USB serial tool.
 
+Send `NETWORK_STATUS` over the same serial connection to read the uptime, ESP32 reset reason, whether the current boot followed an automatic network restart, Wi-Fi reconnect count, API status, and selected symbol. The command works while the market board is open and omits Wi-Fi and API credentials.
+
 On-device setup supports visible personal WPA2 and WPA3 networks. The Tab5 verifies the Wi-Fi connection before saving the change. The selected network becomes the first of up to three saved profiles. Adding a fourth network replaces the last profile. If the connection or save fails, the previous saved profiles remain active. Open and enterprise networks cannot be selected. Use the USB provisioning method above to configure a hidden personal network or update profiles directly.
 
 To clear settings, open the USB provisioning window and run `python3 tools/provision.py --port "$PORT" --clear`. When prompted, hold the device's USB setup control for five seconds and release it. Revoke the old token on the server before handing the device to a new owner.
 
 For final validation on hardware, use the replay scenes to check manual selection, pinning, historical chart ranges, Wi-Fi recovery, TLS rejection, revoked credentials, and overnight brightness. Record results by hardware revision and repeat on the optional keyboard variant if used.
+
+## Traffic
+
+Select **Traffic** (交通) to view the configured directional route list. Use **Registered routes** (登録区間) or **Incidents and restrictions** (事故・規制), the profile selector, and **Refresh** (更新). The route view shows estimated travel time, additional delay and affected distance. A changed or unconfirmed route has no estimated values for the monitored interval. A closure is reported only for a matching incident explicitly categorized as a road closure. The data is reference information; check road operators for current restrictions before travel.
+
+The default **Nearby** (現在地周辺) profile uses a fresh Vistink location to select nearby verified registered corridors and to bound the incident search area. If location data is unavailable, the screen reports that traffic data is unavailable. Other configured profiles can be selected. Traffic loads only while its screen is active. The server controls the next permitted request time and the display expiry. Expired traffic is removed, and the device does not save it to flash. A valid previous snapshot can remain visible during a permitted refresh or throttling interval. **REPLAY** marks synthetic traffic data. Live incidents are separately enabled by the operator. Traffic is available on the standard and A164 firmware builds as of FW 0.2.0.

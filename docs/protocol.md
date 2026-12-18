@@ -56,3 +56,13 @@ Replay uses synthetic values and fixed scenario times. Live values identify thei
 | 503 | Service unavailable |
 
 The unauthenticated `/healthz` and `/readyz` routes return generic health or readiness status. The Worker serves the board from a cached D1 generation and recalculates the clock, session, and freshness for each response.
+
+## Traffic v1
+
+The authenticated GET endpoints `/v1/traffic`, `/v1/traffic/incidents` and `/v1/traffic/profiles` use the existing device request limits and bounded JSON transport. The first two accept an optional single `profile` query parameter, a configured ASCII ID of up to 32 characters. The profile list accepts no query parameters. Unknown profiles are 404, invalid queries are 400, and a different live device is 403. The device never supplies coordinates, endpoints or a provider key.
+
+The profile list includes the server default and the allowed profile IDs and display names. The virtual `nearby` profile ranks verified routes around Vistink’s latest location and constructs a bounded incident area. The device receives no current coordinates. Route and incident snapshots identify the selected profile, whether the response is live or replay, and an overall status. An empty successful incident list with zero counts has a different meaning from an unavailable or disabled snapshot with null counts. Route values are nullable and use seconds, metres and kilometres per hour. Numeric zero is a valid value. A route that cannot be matched to the verified directed motorway corridor carries null metrics. The incident length is the reported event length, including possible portions outside the monitoring box. A closed-road event has an unknown delay even if the provider returns zero. Incident counts refer to the monitored area and configured road numbers. Only the first 20 sorted items are returned; `truncated` reports omitted matches.
+
+`fetched_at` is the acquisition time in UTC, not an observation time. `display_until` is the earliest approved expiry among displayed values, and `next_fetch_at` is the next permitted request time. Both are UTC seconds-resolution ISO 8601 timestamps or null. The device converts them to JST for display and removes expired content from RAM, even if disconnected. A 429 response has the existing error shape and a `Retry-After` in seconds; the device may retain only previously received, still-valid data. Disabled and unavailable data without a display deadline is not reusable. `attribution` is an operator-confirmed display credit; replay visibly identifies synthetic data.
+
+See the schemas `TrafficSnapshot`, `TrafficIncidents` and `TrafficProfiles` in [OpenAPI](../contracts/openapi.json). Provider responses and geometry never cross the device wire.

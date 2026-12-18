@@ -180,6 +180,41 @@ def weather_replay(port, token, decoder):
     print("Worker synthetic weather, access control and HTTP framing: OK")
 
 
+def traffic_replay(port, token, decoder):
+    paths = (
+        ("/v1/traffic/profiles", "TrafficProfiles", "profiles"),
+        ("/v1/traffic?profile=kanto", "TrafficSnapshot", "routes"),
+        ("/v1/traffic/incidents?profile=kanto", "TrafficIncidents", "incidents"),
+    )
+    expect(port, "/v1/traffic", 401)
+    expect(port, "/v1/traffic?url=https://example.test", 400, token)
+    expect(port, "/v1/traffic?profile=kanto&profile=kanto", 400, token)
+    expect(port, "/v1/traffic", 405, token, "POST")
+    for path, schema, kind in paths:
+        body = expect(port, path, 200, token)
+        assert len(body) <= 32768
+        data = json.loads(body)
+        Draft202012Validator(
+            {"components": CONTRACT["components"], "$ref": "#/components/schemas/" + schema},
+            format_checker=FormatChecker(),
+        ).validate(data)
+        assert data["mode"] == "replay"
+        subprocess.run([decoder, kind], input=body, check=True)
+        if kind == "routes":
+            assert len(data["routes"]) == 5
+            assert data["routes"][1]["delay_s"] == 0
+            assert any(route["route_match"] == "changed" and route["duration_s"] is None for route in data["routes"])
+    time.sleep(1.05)
+    nearby = expect(port, "/v1/traffic", 200, token)
+    assert json.loads(nearby)["profile_id"] == "nearby"
+    Draft202012Validator(
+        {"components": CONTRACT["components"], "$ref": "#/components/schemas/TrafficSnapshot"},
+        format_checker=FormatChecker(),
+    ).validate(json.loads(nearby))
+    subprocess.run([decoder, "routes"], input=nearby, check=True)
+    print("Worker synthetic traffic profiles, routes, incidents, OpenAPI and Tab5 wire decoder: OK")
+
+
 def max_live_board(env, state, folder, decoder, weather_decoder):
     live = dict(env, MARKET_COLLECTION_PAUSED="true", MARKET_EXTRA_US="true",
                 EODHD_API_TOKEN="synthetic-no-upstream")
@@ -228,7 +263,7 @@ def main():
     # No production settings, keys, or system proxy are needed for the replay runs.
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("MARKET_", "MIRUBA_", "EODHD_", "JQUANTS_", "CLOUDFLARE_",
-                                "WEATHER_", "VISTINK_", "JMA_", "OPEN_METEO_"))}
+                                "WEATHER_", "VISTINK_", "JMA_", "OPEN_METEO_", "TRAFFIC_", "TOMTOM_"))}
     env["CLOUDFLARE_SEND_METRICS"] = "false"
     with tempfile.TemporaryDirectory(prefix="miruba-d1-integration-") as tmp:
         folder = Path(tmp)
@@ -240,6 +275,7 @@ def main():
         token = admin(env, "devices", "add", "--label", "integration")
         tokyo_token = admin(env, "devices", "add", "--label", "tokyo")
         favorites_token = admin(env, "devices", "add", "--label", "favorites")
+        traffic_token = admin(env, "devices", "add", "--label", "traffic")
         assert len(token) == 43
         cli(env, *migration)
 
@@ -254,6 +290,11 @@ def main():
             str(ROOT / "tools/decode_weather.cpp"), "-o", str(weather_decoder),
         ], check=True)
 
+        traffic_decoder = folder / "decode-traffic"
+        subprocess.run([
+            os.getenv("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
+            str(ROOT / "tools/decode_traffic.cpp"), "-o", str(traffic_decoder),
+        ], check=True)
         for scene in SCENES:
             scene_env = dict(env, MARKET_REPLAY=scene)
             scene_token = tokyo_token if scene == "tokyo" else token
@@ -273,6 +314,7 @@ def main():
                     favorites_roundtrip(port, favorites_token)
                     time.sleep(1.05)
                     weather_replay(port, favorites_token, weather_decoder)
+                    traffic_replay(port, traffic_token, traffic_decoder)
                 if scene == "tokyo":
                     assert decoded.splitlines() == [
                         "N225, 52,364.00, +0.30% mode=replay", "selected=TOPX",

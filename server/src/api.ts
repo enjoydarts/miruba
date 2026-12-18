@@ -4,6 +4,7 @@ import type { D1Database } from "./database.ts";
 import type { Env } from "./env.ts";
 import { getDetailedWeather, getWeather, getWeatherJmaOverview } from "./weather.ts";
 import { getJmaChart, replayJmaChart } from "./jma-weather.ts";
+import { getTraffic, getIncidents, getTrafficProfiles } from "./traffic.ts";
 
 const encoder = new TextEncoder();
 const limit = 32768;
@@ -97,12 +98,18 @@ export async function serve(request: Request, env: Env, ctx: ExecutionContext) {
   const weatherDetailedRoute = path === "/v1/weather/detailed";
   const weatherJmaRoute = path === "/v1/weather/jma";
   const weatherChartRoute = path === "/v1/weather/jma/chart";
+  const trafficRoute = path === "/v1/traffic";
+  const trafficIncidentsRoute = path === "/v1/traffic/incidents";
+  const trafficProfilesRoute = path === "/v1/traffic/profiles";
+  const trafficDataRoute = trafficRoute || trafficIncidentsRoute;
   const favoriteMatch = /^\/v1\/favorites\/([^/]+)$/.exec(path);
   if (path !== "/healthz" && path !== "/readyz" && path !== "/v1/board" &&
-      !searchRoute && !listRoute && !summaryRoute && !weatherRoute && !weatherDetailedRoute && !weatherJmaRoute && !weatherChartRoute && !favoriteMatch) {
+      !searchRoute && !listRoute && !summaryRoute && !weatherRoute && !weatherDetailedRoute && !weatherJmaRoute && !weatherChartRoute &&
+      !trafficDataRoute && !trafficProfilesRoute && !favoriteMatch) {
     return failure(404, "not_found");
   }
-  const allowedMethod = path === "/v1/board" || searchRoute || listRoute || summaryRoute || weatherRoute || weatherDetailedRoute || weatherJmaRoute || weatherChartRoute ? "GET" : null;
+  const allowedMethod = path === "/v1/board" || searchRoute || listRoute || summaryRoute || weatherRoute || weatherDetailedRoute || weatherJmaRoute || weatherChartRoute ||
+    trafficDataRoute || trafficProfilesRoute ? "GET" : null;
   if (allowedMethod && request.method !== allowedMethod && !(favoriteMatch && !summaryRoute && ["PUT", "DELETE"].includes(request.method))) {
     return failure(405, "method_not_allowed", { Allow: allowedMethod });
   }
@@ -110,12 +117,16 @@ export async function serve(request: Request, env: Env, ctx: ExecutionContext) {
     return failure(405, "method_not_allowed", { Allow: "GET, PUT, DELETE" });
   }
   const queryKeys = [...url.searchParams.keys()];
+  const trafficProfile = trafficDataRoute ? url.searchParams.get("profile") : null;
+  const invalidTrafficQuery = trafficDataRoute && url.href.includes("?") &&
+    (queryKeys.length !== 1 || queryKeys[0] !== "profile" || !trafficProfile || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(trafficProfile));
   const allowsEmptyBody = !!favoriteMatch && ["PUT", "DELETE"].includes(request.method);
   if ((request.body !== null && !allowsEmptyBody) ||
       request.headers.has("Transfer-Encoding") ||
       (request.headers.get("Content-Length") !== null && request.headers.get("Content-Length") !== "0") ||
       (["/healthz", "/readyz", "/v1/board"].includes(path) && request.url.includes("?")) ||
-      (!searchRoute && queryKeys.length > 0) ||
+      (!searchRoute && !trafficDataRoute && queryKeys.length > 0) || invalidTrafficQuery ||
+      (trafficProfilesRoute && url.href.includes("?")) ||
       (searchRoute && (queryKeys.length !== 1 || queryKeys[0] !== "q" || !url.searchParams.get("q")))) {
     return failure(400, "bad_request");
   }
@@ -158,6 +169,14 @@ export async function serve(request: Request, env: Env, ctx: ExecutionContext) {
   try {
     const nowS = Math.floor(now / 1000);
     if (!deviceId) return failure(500, "internal");
+
+    if (trafficDataRoute || trafficProfilesRoute) {
+      const result = trafficRoute ? await getTraffic(env, deviceId, nowS, trafficProfile ?? undefined) :
+        trafficIncidentsRoute ? await getIncidents(env, deviceId, nowS, trafficProfile ?? undefined) :
+          await getTrafficProfiles(env, deviceId);
+      return json(result.body, result.status,
+        result.retryAfter === undefined ? {} : { "Retry-After": String(result.retryAfter) });
+    }
 
     if (searchRoute) {
       const query = url.searchParams.get("q")!;

@@ -110,3 +110,58 @@ Plan scheduled D1 exports to a private R2 bucket and retain seven daily and four
 ## Legacy output comparison
 
 When comparing with a previous marketd/SQLite build, use an isolated copy of its database and compare the same fixed clock, market calendar, provider fixtures, and symbol configuration. Compare normalized upstream observations, daily close series, session/focus state, rounded `price_e4` and `change_bp`, API JSON, authentication/expiry behavior, and provider-call budgets. Keep the legacy build read-only and stop its collector during cutover. Never use a production database as the comparison copy.
+
+## TomTom traffic
+
+Traffic is opt-in for live operation and uses an independent replay fixture by default on local replay Workers. The committed `config/traffic.json` contains five illustrative route names and one area with no verified coordinates. Set `TRAFFIC_REPLAY=mixed|clear|unavailable|changed` to select synthetic conditions independently of `MARKET_REPLAY`. Use the real local Worker, rather than the legacy reference server, for this feature. The local admin `check-config` and `status` report configuration and reservation metadata without revealing credentials.
+
+The default traffic profile is **Nearby** (現在地周辺). It reads Vistink's latest location through the existing authenticated `/v1/location` integration. The Worker ranks verified registered routes by distance to their directed corridor and constructs a bounded box around the coarsened current location for incidents. It does not track or save the location, and the exact coordinate is never sent to the traffic provider or the device. A missing or stale Vistink observation makes the nearby result unavailable without a TomTom call. The incident allowance and interval are shared across fixed and dynamic areas. The national expressway number filter is based on the [MLIT route number list](https://www.mlit.go.jp/road/sign/numbering/en/list/) and [Shuto C1 designation](https://www.shutoko.jp/driving/route/).
+
+### Live prerequisites
+
+Before enabling traffic, verify the contract permits an always-on personal, mapless desk display, Worker relay, the planned display lifetime and the exact required credits. Confirm whether an official copyright/attribution service is required and account for any additional requests. The implementation displays operator-confirmed text; a contract requiring a logo or additional attribution calls needs the appropriate licensed assets or integration first. The contract terms and the individual plan remain operator verification items. [TomTom terms](https://docs.tomtom.com/legal/terms-and-conditions) · [TomTom copyrights](https://www.tomtom.com/legal/copyrights/)
+
+Use an independent source or operator survey to fill each verified route's origin/destination, ordered waypoints and directional motorway corridor (GeoJSON longitude, latitude coordinate order), road number, direction and verification source/date. Only mark `verified` after confirmation. A fixed incident area needs its own evidence and a valid Japan bounding box in west, south, east, north order, with an area no greater than 10,000 km². The default examples must remain disabled until verified. Limit verified profiles to six directional routes total, preferably five. Nearby incidents may operate independently of verified route configuration using the authorized Vistink location. The adapter requires matching motorway sections and closely aligned directed geometry (25 m), and suppresses values otherwise. No public traffic data is stored or committed.
+
+| Setting | Default / required value |
+| --- | --- |
+| `TRAFFIC_ENABLED` | `false` |
+| `TRAFFIC_DEVICE_ID` | Empty; set the one authorized device ID |
+| `TOMTOM_API_KEY` | Workers Secret, required only when live traffic is enabled |
+| `TRAFFIC_LICENSE_CONFIRMED` | `false`; confirm agreement and display conditions |
+| `TRAFFIC_ATTRIBUTION` | Empty; approved exact credit text (up to 256 UTF-8 bytes) |
+| `TRAFFIC_PROFILE` | `kanto`; configured fallback/explicit fixed profile |
+| `TRAFFIC_LOCATION_MODE` | `nearby`; choose `fixed` for the original profile behavior |
+| `TRAFFIC_NEARBY_RADIUS_KM` | 30 km, bounded to 1–40, approximate box half-width and maximum route distance |
+| `TRAFFIC_LOCATION_MAX_AGE_S` | 1800 seconds; rejects older Vistink observations |
+| `VISTINK_LOCATION_ORIGIN` / `VISTINK_LOCATION_READ_TOKEN` | Existing location origin and Workers read secret; needed by nearby mode |
+| `TRAFFIC_DISPLAY_MAX_AGE_S` | Unset; explicit positive approved lifetime, at most 86400 |
+| `TRAFFIC_ROUTE_INTERVAL_S` | 900 seconds or longer |
+| `TRAFFIC_INCIDENTS_ENABLED` | `false` |
+| `TRAFFIC_INCIDENT_INTERVAL_S` | 1800 seconds or longer; 900 only with explicit confirmation |
+| `TRAFFIC_INCIDENT_15M_CONFIRMED` | `false`; check the smaller remaining allowance first |
+| `TRAFFIC_ROUTING_MONTHLY_LIMIT` | 0; suggested maximum 18000 |
+| `TRAFFIC_INCIDENT_MONTHLY_LIMIT` | 0; suggested maximum 2200 |
+
+Apply the new migration only to the selected database using the existing D1 migration workflow and keep local/replay separate from production. For local diagnostics, put the key in the ignored, mode-0600 `server/.dev.vars.live` file. Register the Workers Secret only in the separately approved production environment. Disable with `TRAFFIC_ENABLED=false`; disable incidents independently with `TRAFFIC_INCIDENTS_ENABLED=false`. To roll back, disable traffic and roll back Worker and firmware versions using the existing tooling. Leave the migration and its reservation ledger intact. A provider 401 or 403 persistently pauses that API. After correcting the credential and checking the plan, an operator must explicitly clear that API's disabled cooldown entry in the selected database. For local simulation use `npm --prefix server run admin -- traffic resume --api routing --mode live` (or `incidents`). Never reset quota accounting as part of a retry.
+
+The upstream must explicitly allow a positive cache lifetime. The implementation rejects missing, zero, ambiguous, no-store and no-cache directives and limits the remaining display lifetime to the operator cap, subtracting provider age. Routing's published response header guidance currently lists no-cache, so a real response may be unavailable under this policy; confirm the actual response and permitted display behavior before enabling a monitoring deployment. Cache API, KV, D1, R2, logs, backups and firmware persistent storage must never contain live traffic content. [Routing v3](https://docs.tomtom.com/routing-api/documentation/tomtom-orbis-maps/v3/calculate-route) · [Incident Details v2](https://docs.tomtom.com/traffic-api/documentation/tomtom-orbis-maps/v2/traffic-incidents/incident-details)
+
+The authorized one-request-per-API diagnostic on December 18, 2026 received HTTP 200 for both endpoints. Routing returned `no-cache, no-transform`; Incident Details returned `max-age=60`. Under these conditions route values are unavailable and an incident snapshot can be displayed for at most 60 seconds. The 30-minute incident request interval still applies. Both APIs list Japan on their coverage tables. [Routing coverage](https://docs.tomtom.com/routing-api/documentation/tomtom-orbis-maps/v3/product-information/market-coverage) · [Incident coverage](https://docs.tomtom.com/traffic-api/documentation/tomtom-orbis-maps/v2/product-information/market-coverage)
+
+The isolated local D1 diagnostic reported 5 rows read, 7 rows written and 0 ms duration for each initial atomic reservation statement (additional usage and authorization queries are separate). The query-plan test verifies indexed budget and dispatch lookups. A nearby route request makes at most one Vistink HTTP request and six Routing HTTP requests; a nearby incident request makes at most one Vistink HTTP request and one Incident Details HTTP request. These are application HTTP request bounds. Production Worker CPU time and billed subrequests have not been measured.
+
+### Allowances
+
+Public pricing checked December 18, 2026 lists 20,000 monthly Routing requests and 2,500 monthly Incident Details requests. On a Freemium plan each API stops at its allowance. Review other account usage and keep the locally configured limit lower. There is no assumed daily allowance or automatic paid upgrade. [Pricing](https://docs.tomtom.com/pricing) · [Plans and top-ups](https://docs.tomtom.com/platform/documentation/my-tomtom/plans-balance-and-top-ups) · [QPS](https://docs.tomtom.com/platform/documentation/api-best-practices/qps-limits)
+
+| 31 days, screen continuously open | Planned requests |
+| --- | ---: |
+| 5 routes × 15 minutes | 14,880 |
+| 6 routes × 15 minutes | 17,856 |
+| 1 incident area × 30 minutes | 1,488 |
+| 1 incident area × 15 minutes | 2,976 |
+
+Actual allowance renewal time was not specified in the checked public plan description, so both UTC-month usage and a conservative 31-day rolling window are enforced; the entire oldest boundary day is included. An accepted reservation consumes one request even if sending is interrupted or the provider returns an error. Per-target interval checks prevent calls on adjacent slot boundaries; an API-wide dispatch limit and provider cooldown protect concurrent isolates. Threshold logs contain only the API name and usage metadata at 70/85/95 percent. Admin status reports both UTC-month and rolling counts. Metadata is pruned in bounded batches; no traffic payload is stored.
+
+A 15-minute incident interval can exhaust the 2,200-request local limit before month end. It requires explicit authorization and is never the live default. Live verification should start with a small authorized test using verified coordinates and documented contract permission. Confirm market coverage, returned motorway geometry and incident categories, cache directives, and actual account usage before increasing frequency.

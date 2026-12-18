@@ -296,4 +296,32 @@ describe("device HTTP API on local D1", () => {
     expect(await readAttempts()).toBe(before);
     expect(upstream).not.toHaveBeenCalled();
   });
+
+  it("does not count the Japanese lunch break toward delayed quote staleness", async () => {
+    const now = Date.parse("2026-12-11T03:41:00Z"); // 12:41 JST
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected provider call"));
+    const nowS = Math.floor(now / 1000);
+    const ids = ["N225", "TOPX", "GSPC", "IXIC", "SOX", "VIX", "USDJPY"];
+    const bars = ids.map((symbol) => ({ symbol, trading_day: "2026-12-10", close_e4: 580000000,
+      fetched_s: nowS - 86400, source: "eodhd" }));
+    const live = { MARKET_MODE: "live", MARKET_EXTRA_US: "false", MARKET_SCHEDULE: "active" };
+
+    for (const [observedAt, expected] of [
+      ["2026-12-11T02:30:00Z", "ok"], // 11:30 observation, 11 minutes of trading time old
+      ["2026-12-11T02:15:00Z", "ok"], // 11:15 observation, 26 minutes of trading time old
+      ["2026-12-11T01:45:00Z", "stale"], // 10:45 observation, 56 minutes of trading time old
+    ] as const) {
+      const asofS = Math.floor(Date.parse(observedAt) / 1000);
+      const quotes = [{ symbol: "N225", trading_day: "2026-12-11", asof_s: asofS,
+        price_e4: 580811914, prev_e4: 580000000, fetched_s: asofS + 900, source: "eodhd" }];
+      await DB.prepare("UPDATE board_state SET generation=8, generated_s=?, payload_json=? WHERE singleton=1")
+        .bind(asofS + 900, JSON.stringify({ bars, quotes, states: [] })).run();
+      const { token } = await device();
+      const response = await get("/v1/board", token, live);
+      expect(response.status).toBe(200);
+      const board = await response.json() as { quotes: { id: string; quality: string }[] };
+      expect(board.quotes.find((quote) => quote.id === "N225")?.quality).toBe(expected);
+    }
+  });
 });
