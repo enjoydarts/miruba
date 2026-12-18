@@ -164,6 +164,7 @@ function alertBudget(api: TrafficApi, used: number, limit: number): void {
 }
 
 async function recordFailure(env: Env, api: TrafficApi, result: ProviderResult<unknown>, nowS: number) {
+  if (result.kind !== "ok") console.info({ event: "traffic_provider_result", api, status: result.kind, reason: result.reason ?? null });
   if (result.kind === "unauthorized") await setTrafficCooldown(env.DB, api, nowS, true);
   else if (result.kind === "limited") await setTrafficCooldown(env.DB, api, nowS + (result.retryAfter ?? 1800));
 }
@@ -312,6 +313,7 @@ export async function getIncidents(env: Env, deviceId: string, nowS: number, pro
     return { status: 200, body: incidentEnvelope(profile, "unavailable",
       Math.max(next, nowS + (result.retryAfter ?? 0))) };
   }
+  console.info({ event: "traffic_provider_result", api: "incidents", status: "ok" });
   return { status: 200, body: { ...incidentEnvelope(profile, "ok", next), ...result.data,
     fetched_at: isoTraffic(result.fetchedS), display_until: isoTraffic(result.displayUntilS), attribution: settings.attribution } };
 }

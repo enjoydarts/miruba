@@ -124,6 +124,21 @@ describe("traffic incident normalization", () => {
     expect(data.items[0]).toMatchObject({ category: "road_closed", delay_s: null });
   });
 
+  it("accepts large incident areas, while ignoring unmatched incidents without road numbers", async () => {
+    const items = Array.from({ length: 700 }, (_, index) => incident(`event-${index}`, "jam", null,
+      { description: "あ".repeat(950) }));
+    const body = JSON.stringify({ incidents: items });
+    expect(new TextEncoder().encode(body).byteLength).toBeGreaterThan(256 * 1024);
+    const response = await fetchIncidents(area, ["E1"], settings, nowS,
+      vi.fn(async () => mockResponse({ incidents: [incident("missing", "jam", null)] } ,
+        { ...cacheHeaders, "Cache-Control": "public, max-age=60" })) as typeof fetch);
+    expect(response).toMatchObject({ kind: "ok", data: { counts: { all: 1, matched: 0 }, items: [] } });
+
+    const largeResponse = await fetchIncidents(area, ["E1"], settings, nowS,
+      vi.fn(async () => mockResponse(JSON.parse(body), { ...cacheHeaders, "Cache-Control": "public, max-age=60" })) as typeof fetch);
+    expect(largeResponse).toMatchObject({ kind: "ok", data: { counts: { all: 700, matched: 0 } } });
+  });
+
   it("queries incidents with bounded attributes and returns unavailable without verified area", async () => {
     const fetchImpl = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
       mockResponse({ incidents: [incident("i", "jam", ["E1"])] }));

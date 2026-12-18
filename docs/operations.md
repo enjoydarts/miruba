@@ -151,6 +151,8 @@ The authorized one-request-per-API diagnostic on December 18, 2026 received HTTP
 
 The isolated local D1 diagnostic reported 5 rows read, 7 rows written and 0 ms duration for each initial atomic reservation statement (additional usage and authorization queries are separate). The query-plan test verifies indexed budget and dispatch lookups. A nearby route request makes at most one Vistink HTTP request and six Routing HTTP requests; a nearby incident request makes at most one Vistink HTTP request and one Incident Details HTTP request. These are application HTTP request bounds. Production Worker CPU time and billed subrequests have not been measured.
 
+A representative 30 km Tokyo-area Incident Details diagnostic returned an HTTP 200 response of 686,673 bytes. Incident responses are bounded at 4 MiB and at most 4,096 events are parsed; at most 20 matching items are sent to the device. Routing responses retain their 256 KiB bound. Provider diagnostics log only the API, outcome and failure category.
+
 ### Allowances
 
 Public pricing checked December 18, 2026 lists 20,000 monthly Routing requests and 2,500 monthly Incident Details requests. On a Freemium plan each API stops at its allowance. Review other account usage and keep the locally configured limit lower. There is no assumed daily allowance or automatic paid upgrade. [Pricing](https://docs.tomtom.com/pricing) · [Plans and top-ups](https://docs.tomtom.com/platform/documentation/my-tomtom/plans-balance-and-top-ups) · [QPS](https://docs.tomtom.com/platform/documentation/api-best-practices/qps-limits)

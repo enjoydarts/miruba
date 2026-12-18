@@ -6,7 +6,8 @@ import scenes from "../../fixtures/traffic/scenes.json" with { type: "json" };
 export type TrafficSettings = { apiKey: string; maxAgeS: number; attribution: string };
 export type ProviderResult<T> =
   | { kind: "ok"; data: T; displayUntilS: number; fetchedS: number }
-  | { kind: "error" | "unauthorized" | "limited" | "unavailable"; retryAfter?: number; retentionDenied?: boolean };
+  | { kind: "error" | "unauthorized" | "limited" | "unavailable"; retryAfter?: number; retentionDenied?: boolean;
+      reason?: "timeout" | "http_status" | "retention" | "oversize" | "schema" | "transport" };
 export type IncidentData = Pick<TrafficIncidentSnapshot, "items" | "truncated"> & {
   counts: NonNullable<TrafficIncidentSnapshot["counts"]>;
 };
@@ -14,6 +15,7 @@ export type IncidentData = Pick<TrafficIncidentSnapshot, "items" | "truncated"> 
 type Point = [number, number];
 type RecordValue = Record<string, unknown>;
 const maxBodyBytes = 256 * 1024;
+const maxIncidentBodyBytes = 4 * 1024 * 1024;
 export const trafficReplayNames = new Set(Object.keys(scenes));
 export const isoTraffic = (seconds: number) => new Date(seconds * 1000).toISOString().replace(/\.000Z$/, "Z");
 
@@ -117,10 +119,10 @@ export function retrySeconds(value: string | null, nowS: number): number {
   return Number.isSafeInteger(seconds) ? Math.min(31 * 86400, Math.max(1, seconds)) : 1800;
 }
 
-async function boundedJson(response: Response): Promise<unknown> {
+async function boundedJson(response: Response, maximum = maxBodyBytes): Promise<unknown> {
   const declaredLength = response.headers.get("Content-Length");
-  if (declaredLength !== null && (!/^\d+$/.test(declaredLength) || Number(declaredLength) > maxBodyBytes))
-    throw new Error("Invalid response length");
+  if (declaredLength !== null && (!/^\d+$/.test(declaredLength) || Number(declaredLength) > maximum))
+    throw new RangeError("Response too large");
   if (!response.body) throw new Error("Empty response");
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -130,7 +132,7 @@ async function boundedJson(response: Response): Promise<unknown> {
       const next = await reader.read();
       if (next.done) break;
       length += next.value.byteLength;
-      if (length > maxBodyBytes) throw new Error("Response too large");
+      if (length > maximum) throw new RangeError("Response too large");
       chunks.push(next.value);
     }
     const combined = new Uint8Array(length);
@@ -148,12 +150,13 @@ async function boundedJson(response: Response): Promise<unknown> {
 }
 
 async function fetchProvider<T>(url: string, init: RequestInit, settings: TrafficSettings, nowS: number,
-  parse: (value: unknown, fetchedS: number) => T | null, fetchImpl: typeof fetch): Promise<ProviderResult<T>> {
+  parse: (value: unknown, fetchedS: number) => T | null, fetchImpl: typeof fetch,
+  bodyMaximum = maxBodyBytes): Promise<ProviderResult<T>> {
   const controller = new AbortController();
   const started = performance.now();
   let deadline: ReturnType<typeof setTimeout> | undefined;
   const expired = new Promise<ProviderResult<T>>(resolve => {
-    deadline = setTimeout(() => { controller.abort(); resolve({ kind: "error" }); }, 8000);
+    deadline = setTimeout(() => { controller.abort(); resolve({ kind: "error", reason: "timeout" }); }, 8000);
   });
   const work = async (): Promise<ProviderResult<T>> => {
     try {
@@ -162,20 +165,20 @@ async function fetchProvider<T>(url: string, init: RequestInit, settings: Traffi
         await response.body?.cancel().catch(() => undefined);
         if (response.status === 401 || response.status === 403) return { kind: "unauthorized" };
         if (response.status === 429) return { kind: "limited", retryAfter: retrySeconds(response.headers.get("Retry-After"), nowS) };
-        return { kind: response.status === 404 ? "unavailable" : "error" };
+        return { kind: response.status === 404 ? "unavailable" : "error", reason: "http_status" };
       }
       const displayUntilS = displayExpiry(response.headers, nowS, settings.maxAgeS);
       if (displayUntilS === null) {
         await response.body?.cancel().catch(() => undefined);
-        return { kind: "unavailable", retentionDenied: true };
+        return { kind: "unavailable", retentionDenied: true, reason: "retention" };
       }
-      const body = await boundedJson(response);
+      const body = await boundedJson(response, bodyMaximum);
       const fetchedS = nowS + Math.floor((performance.now() - started) / 1000);
       if (fetchedS >= displayUntilS || controller.signal.aborted) return { kind: "unavailable" };
       const data = parse(body, fetchedS);
-      return data === null ? { kind: "error" } : { kind: "ok", data, fetchedS, displayUntilS };
-    } catch {
-      return { kind: "error" };
+      return data === null ? { kind: "error", reason: "schema" } : { kind: "ok", data, fetchedS, displayUntilS };
+    } catch (cause) {
+      return { kind: "error", reason: cause instanceof RangeError ? "oversize" : "transport" };
     }
   };
   try { return await Promise.race([work(), expired]); }
@@ -330,8 +333,9 @@ export function normalizeIncidents(value: unknown, allowedRoads: readonly string
     const end = timestamp(properties.endTime);
     if ((start && Date.parse(start) / 1000 > nowS) || (end && Date.parse(end) / 1000 <= nowS)) continue;
     all.add(id);
-    if (!Array.isArray(properties.roadNumbers)) return null;
-    const road = properties.roadNumbers.map(normalizeRoadNumber).find(number => roads.has(number));
+    if (properties.roadNumbers !== undefined && properties.roadNumbers !== null && !Array.isArray(properties.roadNumbers)) return null;
+    const road = Array.isArray(properties.roadNumbers) ?
+      properties.roadNumbers.map(normalizeRoadNumber).find(number => roads.has(number)) : undefined;
     if (!road || matched.has(id)) continue;
     const category = typeof properties.iconCategory === "string" ?
       incidentCategories[properties.iconCategory] ?? "unknown" : "unknown";
@@ -355,5 +359,5 @@ export async function fetchIncidents(area: TrafficAreaConfig, allowedRoads: read
     method: "GET", headers: { "TomTom-Api-Key": settings.apiKey, "Accept": "application/json",
       "Accept-Language": "ja-JP",
       "Attributes": "incidents(properties(id,iconCategory,startTime,endTime,from,to,lengthInMeters,delayInSeconds,roadNumbers,timeValidity,lastReportTime))" },
-  }, settings, nowS, body => normalizeIncidents(body, allowedRoads, nowS), fetchImpl);
+  }, settings, nowS, body => normalizeIncidents(body, allowedRoads, nowS), fetchImpl, maxIncidentBodyBytes);
 }
