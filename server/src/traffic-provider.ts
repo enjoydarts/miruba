@@ -164,7 +164,9 @@ async function fetchProvider<T>(url: string, init: RequestInit, settings: Traffi
   });
   const work = async (): Promise<ProviderResult<T>> => {
     try {
-      const response = await fetchImpl(url, { ...init, signal: controller.signal, cache: "no-store", redirect: "error" });
+      // The configured Workers compatibility date does not enable redirect:error.
+      // A manual redirect is returned as a non-success status and never followed.
+      const response = await fetchImpl(url, { ...init, signal: controller.signal, cache: "no-store", redirect: "manual" });
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
         if (response.status === 401 || response.status === 403) return { kind: "unauthorized" };
@@ -182,7 +184,8 @@ async function fetchProvider<T>(url: string, init: RequestInit, settings: Traffi
       const data = parse(body, fetchedS);
       return data === null ? { kind: "error", reason: "schema" } : { kind: "ok", data, fetchedS, displayUntilS };
     } catch (cause) {
-      return { kind: "error", reason: cause instanceof RangeError ? "oversize" : "transport" };
+      return { kind: "error", reason: controller.signal.aborted ? "timeout" :
+        cause instanceof RangeError ? "oversize" : cause instanceof SyntaxError ? "schema" : "transport" };
     }
   };
   try { return await Promise.race([work(), expired]); }

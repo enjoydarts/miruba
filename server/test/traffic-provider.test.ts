@@ -78,6 +78,7 @@ describe("traffic provider route normalization", () => {
     expect((init?.headers as Record<string, string>)["TomTom-Api-Key"]).toBe("synthetic-key");
     expect((init?.headers as Record<string, string>).Attributes).toContain("sections(motorway,traffic)");
     expect(init?.cache).toBe("no-store");
+    expect(init?.redirect).toBe("manual");
 
     const limited = await fetchRoute(route, settings, nowS,
       vi.fn(async () => mockResponse({}, {}, 429,)) as typeof fetch);
