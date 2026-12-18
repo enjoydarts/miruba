@@ -68,6 +68,7 @@ export default defineConfig(({ mode }) => {
         TRAFFIC_INCIDENT_MONTHLY_LIMIT: bindings.text(live ? process.env.TRAFFIC_INCIDENT_MONTHLY_LIMIT ?? "0" : "0"),
         TRAFFIC_PROFILE: bindings.text(process.env.TRAFFIC_PROFILE ?? "kanto"),
         TRAFFIC_DISPLAY_MAX_AGE_S: bindings.text(live ? process.env.TRAFFIC_DISPLAY_MAX_AGE_S ?? "" : ""),
+        TRAFFIC_KEEP_LAST_DISPLAY: bindings.text(String(live && process.env.TRAFFIC_KEEP_LAST_DISPLAY === "true")),
         TRAFFIC_REPLAY: bindings.text(process.env.TRAFFIC_REPLAY ?? "mixed"),
         TRAFFIC_LOCATION_MODE: bindings.text(trafficLocationMode),
         TRAFFIC_NEARBY_RADIUS_KM: bindings.text(process.env.TRAFFIC_NEARBY_RADIUS_KM ?? "30"),

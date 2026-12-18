@@ -3,7 +3,7 @@ import type { TrafficAreaConfig, TrafficProfile, TrafficRouteConfig, TrafficRout
   IncidentCategory } from "./traffic-types.ts";
 import scenes from "../../fixtures/traffic/scenes.json" with { type: "json" };
 
-export type TrafficSettings = { apiKey: string; maxAgeS: number; attribution: string };
+export type TrafficSettings = { apiKey: string; maxAgeS: number; attribution: string; retainLastDisplay?: boolean };
 export type ProviderResult<T> =
   | { kind: "ok"; data: T; displayUntilS: number; fetchedS: number }
   | { kind: "error" | "unauthorized" | "limited" | "unavailable"; retryAfter?: number; retentionDenied?: boolean;
@@ -95,21 +95,25 @@ export function replayIncidents(profile: TrafficProfile, scene: string | undefin
     counts: available ? incidentCounts(items, items.length) : null, items: items.slice(0, 20), truncated: items.length > 20 };
 }
 
-// Display retention requires positive explicit cache permission and an approved operator cap.
-export function displayExpiry(headers: Headers, requestS: number, maxAgeS: number): number | null {
+// HTTP freshness and the operator-authorized last display lifetime are separate limits.
+export function displayExpiry(headers: Headers, requestS: number, maxAgeS: number, retainLastDisplay = false): number | null {
   const cacheControl = headers.get("Cache-Control");
   if (!cacheControl || !Number.isSafeInteger(maxAgeS) || maxAgeS <= 0) return null;
   const directives = cacheControl.toLowerCase().split(",").map(part => part.trim());
-  if (directives.some(part => /^(?:no-store|no-cache)(?:\s*=|$)/.test(part))) return null;
+  const noCache = directives.some(part => /^(?:no-cache)(?:\s*=|$)/.test(part));
+  if (directives.some(part => /^(?:no-store)(?:\s*=|$)/.test(part)) || (!retainLastDisplay && noCache)) return null;
   const ages = directives.filter(part => /^max-age\s*=/.test(part));
-  if (ages.length !== 1 || !/^max-age\s*=\s*\d+$/.test(ages[0]!)) return null;
-  const maxAge = Number(ages[0]!.split("=")[1]);
+  if (ages.length > 1 || (ages.length === 1 && !/^max-age\s*=\s*\d+$/.test(ages[0]!)) ||
+      (ages.length === 0 && !(retainLastDisplay && noCache))) return null;
+  const maxAge = ages.length === 1 ? Number(ages[0]!.split("=")[1]) : null;
   const rawAge = headers.get("Age") ?? "0";
-  if (!/^\d+$/.test(rawAge) || !Number.isSafeInteger(maxAge) || maxAge <= 0) return null;
+  if (!/^\d+$/.test(rawAge) || !Number.isSafeInteger(Number(rawAge)) ||
+      (maxAge !== null && (!Number.isSafeInteger(maxAge) || maxAge <= 0))) return null;
   const responseDate = headers.get("Date");
   const dateAge = responseDate === null ? 0 : requestS - Math.floor(Date.parse(responseDate) / 1000);
   const age = Math.max(Number(rawAge), dateAge, 0);
-  const ttl = Math.min(maxAgeS, maxAge - age);
+  if (!Number.isSafeInteger(age) || (maxAge !== null && age >= maxAge)) return null;
+  const ttl = retainLastDisplay ? maxAgeS : Math.min(maxAgeS, maxAge! - age);
   return Number.isSafeInteger(ttl) && ttl > 0 ? requestS + ttl : null;
 }
 
@@ -167,7 +171,7 @@ async function fetchProvider<T>(url: string, init: RequestInit, settings: Traffi
         if (response.status === 429) return { kind: "limited", retryAfter: retrySeconds(response.headers.get("Retry-After"), nowS) };
         return { kind: response.status === 404 ? "unavailable" : "error", reason: "http_status" };
       }
-      const displayUntilS = displayExpiry(response.headers, nowS, settings.maxAgeS);
+      const displayUntilS = displayExpiry(response.headers, nowS, settings.maxAgeS, settings.retainLastDisplay);
       if (displayUntilS === null) {
         await response.body?.cancel().catch(() => undefined);
         return { kind: "unavailable", retentionDenied: true, reason: "retention" };

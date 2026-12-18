@@ -138,7 +138,15 @@ describe("traffic service with synthetic providers", () => {
     expect((await trafficBudgetStatus(DB, nowS, 10, 10)).apis.routing.used).toBe(0);
   });
 
-  it("uses a fresh Vistink location for a single nearby incident area without requiring verified routes", async () => {
+  it("keeps the last incident display for the operator-authorized lifetime", async () => {
+    const enabled: Env = { ...live, TRAFFIC_KEEP_LAST_DISPLAY: "true", TRAFFIC_DISPLAY_MAX_AGE_S: "1800" };
+    const fetcher = vi.fn(async () => httpResponse({ incidents: [] }, 200, { "Cache-Control": "max-age=60" }));
+    const result = await getIncidents(enabled, "device", nowS, "test", { config, fetchImpl: fetcher as typeof fetch });
+    expect(result.body).toMatchObject({ status: "ok", display_until: new Date((nowS + 1800) * 1000).toISOString().replace(".000Z", "Z") });
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it("uses the saved Vistink location for a single nearby incident area without requiring verified routes", async () => {
     const nearby: Env = { ...live, TRAFFIC_PROFILE: "kanto", TRAFFIC_LOCATION_MODE: "nearby",
       TRAFFIC_ROUTING_MONTHLY_LIMIT: "0", VISTINK_LOCATION_ORIGIN: "https://vistink.test",
       VISTINK_LOCATION_READ_TOKEN: "synthetic-location-token" };

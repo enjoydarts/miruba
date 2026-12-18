@@ -29,6 +29,7 @@ interface Policy {
   incidentLimit: number;
   incidentsEnabled: boolean;
   maxAge: number;
+  retainLastDisplay: boolean;
   locationMode: string;
   radiusKm: number;
   locationMaxAgeS: number;
@@ -72,6 +73,7 @@ function evaluatePolicy(env: TrafficEnv, config: TrafficConfig): Policy {
     incidentLimit: integer(env.TRAFFIC_INCIDENT_MONTHLY_LIMIT, 0, 0, 2200),
     incidentsEnabled: !live || env.TRAFFIC_INCIDENTS_ENABLED === "true",
     maxAge: integer(env.TRAFFIC_DISPLAY_MAX_AGE_S || undefined, 0, 1, 86400),
+    retainLastDisplay: live && env.TRAFFIC_KEEP_LAST_DISPLAY === "true",
     locationMode: locationMode(env), radiusKm: integer(env.TRAFFIC_NEARBY_RADIUS_KM, 30, 1, 40),
     locationMaxAgeS: integer(env.TRAFFIC_LOCATION_MAX_AGE_S, 0, 0, 86400),
     routesReady: !live, incidentsReady: !live,
@@ -85,7 +87,7 @@ function evaluatePolicy(env: TrafficEnv, config: TrafficConfig): Policy {
   if (!live) return trafficReplayNames.has(env.TRAFFIC_REPLAY ?? "mixed") ?
     policy : invalid("Unknown synthetic traffic scene");
   for (const value of [env.TRAFFIC_ENABLED, env.TRAFFIC_LICENSE_CONFIRMED, env.TRAFFIC_INCIDENTS_ENABLED,
-    env.TRAFFIC_INCIDENT_15M_CONFIRMED]) {
+    env.TRAFFIC_INCIDENT_15M_CONFIRMED, env.TRAFFIC_KEEP_LAST_DISPLAY]) {
     if (value !== undefined && value !== "true" && value !== "false") return invalid("Invalid boolean traffic flag");
   }
   if (![policy.routeInterval, policy.incidentInterval, policy.routeLimit, policy.incidentLimit, policy.maxAge].every(Number.isFinite))
@@ -118,7 +120,7 @@ export function trafficConfigStatus(env: TrafficEnv): Policy {
   try { return evaluatePolicy(env, loadTrafficConfig()); }
   catch {
     return { enabled: false, valid: false, reason: "Invalid traffic configuration file", profile: "",
-      routeInterval: 900, incidentInterval: 1800, routeLimit: 0, incidentLimit: 0, incidentsEnabled: false, maxAge: 0,
+      routeInterval: 900, incidentInterval: 1800, routeLimit: 0, incidentLimit: 0, incidentsEnabled: false, maxAge: 0, retainLastDisplay: false,
       locationMode: "nearby", radiusKm: 30, locationMaxAgeS: 0, routesReady: false, incidentsReady: false };
   }
 }
@@ -153,7 +155,8 @@ function retryAfter(nowS: number, nextS: number): number {
 }
 
 function trafficSettings(env: Env, policy: Policy): TrafficSettings {
-  return { apiKey: env.TOMTOM_API_KEY!, maxAgeS: policy.maxAge, attribution: env.TRAFFIC_ATTRIBUTION! };
+  return { apiKey: env.TOMTOM_API_KEY!, maxAgeS: policy.maxAge, attribution: env.TRAFFIC_ATTRIBUTION!,
+    retainLastDisplay: policy.retainLastDisplay };
 }
 
 function alertBudget(api: TrafficApi, used: number, limit: number): void {

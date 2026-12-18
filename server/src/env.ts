@@ -29,6 +29,7 @@ export interface Env {
   TRAFFIC_INCIDENT_MONTHLY_LIMIT?: string;
   TRAFFIC_PROFILE?: string;
   TRAFFIC_DISPLAY_MAX_AGE_S?: string;
+  TRAFFIC_KEEP_LAST_DISPLAY?: string;
   TRAFFIC_REPLAY?: string;
   TRAFFIC_LOCATION_MODE?: string;
   TRAFFIC_NEARBY_RADIUS_KM?: string;

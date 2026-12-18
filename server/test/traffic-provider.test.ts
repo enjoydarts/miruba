@@ -165,4 +165,16 @@ describe("traffic display cache permission", () => {
     expect(displayExpiry(new Headers({ "Cache-Control": "no-store, max-age=900" }), nowS, 600)).toBeNull();
     expect(displayExpiry(new Headers({ "Cache-Control": "no-cache, max-age=900" }), nowS, 600)).toBeNull();
   });
+
+  it("allows the explicitly configured last display lifetime for a direct no-cache response", () => {
+    expect(displayExpiry(new Headers({ "Cache-Control": "no-cache, max-age=60" }), nowS, 1800, true))
+      .toBe(nowS + 1800);
+    expect(displayExpiry(new Headers({ "Cache-Control": "no-cache, no-transform" }), nowS, 1800, true))
+      .toBe(nowS + 1800);
+    expect(displayExpiry(new Headers({ "Cache-Control": "public, max-age=60" }), nowS, 1800, true))
+      .toBe(nowS + 1800);
+    expect(displayExpiry(new Headers({ "Cache-Control": "no-store, max-age=60" }), nowS, 1800, true)).toBeNull();
+    expect(displayExpiry(new Headers({ "Cache-Control": "max-age=60", Age: "60" }), nowS, 1800, true)).toBeNull();
+    expect(displayExpiry(new Headers({ "Cache-Control": "no-cache, max-age=60" }), nowS, 1800)).toBeNull();
+  });
 });
