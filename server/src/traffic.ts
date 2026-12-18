@@ -107,7 +107,7 @@ function evaluatePolicy(env: TrafficEnv, config: TrafficConfig): Policy {
   const nearby = policy.locationMode === "nearby";
   const locationReady = !!env.VISTINK_LOCATION_ORIGIN && !!env.VISTINK_LOCATION_READ_TOKEN;
   policy.routesReady = policy.routeLimit > 0 && (nearby ? locationReady && verifiedRouteCount > 0 :
-    verifiedProfiles.some(profile => profile.id === selected.id));
+    selected.routes.some(route => route.verified));
   policy.incidentsReady = policy.incidentsEnabled && policy.incidentLimit > 0 && (nearby ? locationReady :
     !!selected.area?.verified && verifiedProfiles.some(profile => profile.id === selected.id) &&
       verifiedProfiles.filter(profile => profile.area?.verified).length <= 1);
@@ -182,7 +182,7 @@ export async function getTrafficProfiles(env: Env, deviceId: string): Promise<Tr
   const policy = evaluatePolicy(env, config);
   if (!profileFrom(config, env)) return error(503, "not_ready");
   const profiles = env.MARKET_MODE === "live" && policy.enabled && policy.valid ?
-    config.profiles.filter(profile => profile.routes.length && profile.routes.every(route => route.verified)) :
+    config.profiles.filter(profile => profile.routes.some(route => route.verified)) :
     config.profiles;
   const items = profiles.map(({ id, name }) => ({ id, name }));
   if (policy.locationMode === "nearby") items.unshift({ id: "nearby", name: "現在地周辺" });
@@ -209,7 +209,10 @@ export async function getTraffic(env: Env, deviceId: string, nowS: number, profi
     if (!location) return { status: 200, body: routeEnvelope(profile, "unavailable", [], nowS + policy.routeInterval) };
     profile = { ...profile, routes: nearbyRoutes(location, config.profiles.flatMap(entry => entry.routes), policy.radiusKm) };
     if (!profile.routes.length) return { status: 200, body: routeEnvelope(profile, "unavailable", [], nowS + policy.routeInterval) };
-  } else if (!profile.routes.length || profile.routes.some(route => !route.verified)) return disabled();
+  } else {
+    profile = { ...profile, routes: profile.routes.filter(route => route.verified) };
+    if (!profile.routes.length) return disabled();
+  }
 
   const settings = trafficSettings(env, policy);
   const started = performance.now();

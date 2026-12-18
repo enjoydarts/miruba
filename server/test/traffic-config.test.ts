@@ -10,10 +10,13 @@ const validRoute = {
 };
 
 describe("traffic config", () => {
-  it("loads synthetic profiles with live routes unverified", () => {
+  it("loads the independently verified E6 corridor and leaves the remaining candidates unverified", () => {
     const config = loadTrafficConfig(sample);
     expect(config.default_profile_id).toBe("kanto");
-    expect(config.profiles[0].routes.every((route) => route.verified === false && route.origin === null)).toBe(true);
+    expect(config.profiles[0].routes.filter(route => route.verified)).toMatchObject([
+      { id: "e6-up", road_number: "E6", direction: "上り", from: "流山IC", to: "三郷JCT" },
+    ]);
+    expect(config.profiles[0].routes.filter(route => !route.verified).every(route => route.origin === null)).toBe(true);
   });
 
   it("requires road and direction evidence plus corridor for verified routes", () => {

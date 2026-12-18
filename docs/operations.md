@@ -123,6 +123,8 @@ Before enabling traffic, verify the contract permits an always-on personal, mapl
 
 Use an independent source or operator survey to fill each verified route's origin/destination, ordered waypoints and directional motorway corridor (GeoJSON longitude, latitude coordinate order), road number, direction and verification source/date. Only mark `verified` after confirmation. A fixed incident area needs its own evidence and a valid Japan bounding box in west, south, east, north order, with an area no greater than 10,000 km². The default examples must remain disabled until verified. Limit verified profiles to six directional routes total, preferably five. Nearby incidents may operate independently of verified route configuration using the authorized Vistink location. The adapter requires matching motorway sections and closely aligned directed geometry (25 m), and suppresses values otherwise. No public traffic data is stored or committed.
 
+The E6 Nagareyama IC to Misato JCT inbound corridor is verified using an ordered chain of one-way E6 motorway ways from OpenStreetMap and the directional route in NEXCO East's December 27, 2024 notice. The configured geometry is derived from OpenStreetMap data, © OpenStreetMap contributors, under the [Open Database License (ODbL)](https://www.openstreetmap.org/copyright). The source and way IDs are recorded in `config/traffic.json`. The actual Routing API returned a matched route with travel time in a separate diagnostic. The other candidate corridors remain unverified. [NEXCO East notice](https://www.e-nexco.co.jp/pressroom/cms_assets/pressroom/2024/12/27/pdf.pdf#page=5)
+
 | Setting | Default / required value |
 | --- | --- |
 | `TRAFFIC_ENABLED` | `false` |

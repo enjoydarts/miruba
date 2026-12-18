@@ -120,7 +120,11 @@ describe("traffic service with synthetic providers", () => {
     expect((await getTraffic(live, "device", nowS, "unknown", deps)).status).toBe(404);
     expect((await getTraffic({ ...live, TOMTOM_API_KEY: undefined }, "device", nowS, "test", deps)).body)
       .toMatchObject({ status: "disabled" });
-    expect((await getTraffic({ ...live, TRAFFIC_PROFILE: "kanto" }, "device", nowS)).body).toMatchObject({ status: "disabled" });
+    const unverified = structuredClone(config);
+    unverified.profiles[0].routes = [{ ...route, verified: false, source: null, verification: null,
+      corridor: [], origin: null, destination: null }];
+    expect((await getTraffic(live, "device", nowS, "test", { config: unverified, fetchImpl: fake as typeof fetch })).body)
+      .toMatchObject({ status: "disabled" });
     expect(fake).not.toHaveBeenCalled();
     expect(trafficConfigStatus({ MARKET_MODE: "live", TRAFFIC_ENABLED: "false" }).valid).toBe(true);
   });
@@ -199,6 +203,16 @@ describe("traffic service with synthetic providers", () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
     expect((await DB.prepare("SELECT target_id FROM traffic_dispatch WHERE api='routing'").all()).results)
       .toEqual([{ target_id: route.id }]);
+  });
+
+  it("shows the verified routes within an explicitly selected profile containing unverified candidates", async () => {
+    const mixed = structuredClone(config);
+    mixed.profiles[0].routes.push({ ...route, id: "unverified-example", verified: false,
+      source: null, verification: null, corridor: [], origin: null, destination: null });
+    const fetcher = vi.fn(async () => httpResponse(routeBody));
+    const result = await getTraffic(live, "device", nowS, "test", { config: mixed, fetchImpl: fetcher as typeof fetch });
+    expect(result.body).toMatchObject({ status: "ok", routes: [{ id: route.id }] });
+    expect(fetcher).toHaveBeenCalledOnce();
   });
 });
 
