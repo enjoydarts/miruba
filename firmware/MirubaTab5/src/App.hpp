@@ -86,6 +86,7 @@ struct NetworkMessage {
   bool hasTrafficIncidents = false;
   bool hasTrafficProfiles = false;
   bool trafficUnauthorized = false;
+  bool trafficRateLimited = false;
   uint32_t trafficRetryAfter = 0;
   uint32_t trafficGeneration = 0;
   tab5::TrafficSnapshot traffic{};
@@ -134,6 +135,7 @@ class App {
   uint32_t trafficGeneration_ = 1;
   uint8_t trafficListPage_ = 0;
   bool trafficRouteExpired_ = false, trafficIncidentExpired_ = false;
+  bool trafficRouteWaiting_ = false, trafficIncidentWaiting_ = false;
   uint32_t trafficRouteExpiresAt_ = 0, trafficIncidentExpiresAt_ = 0;
   uint32_t trafficRouteNextFetchAt_ = 0, trafficIncidentNextFetchAt_ = 0;
   tab5::TrafficSnapshot traffic_{};
@@ -561,6 +563,7 @@ class App {
     trafficRouteExpiresAt_ = trafficIncidentExpiresAt_ = 0;
     trafficRouteNextFetchAt_ = trafficIncidentNextFetchAt_ = 0;
     trafficRouteExpired_ = trafficIncidentExpired_ = false;
+    trafficRouteWaiting_ = trafficIncidentWaiting_ = false;
     trafficListPage_ = 0;
     auto pending=favoriteWorkRequested_.load();
     if(pending==FavoriteWork::Traffic || pending==FavoriteWork::TrafficIncidents || pending==FavoriteWork::TrafficProfiles)
@@ -1156,6 +1159,9 @@ class App {
 
   void drawTraffic() {
     auto& d = M5.Display;
+    // The spinner is drawn in the gap beside the refresh control. Clear the
+    // entire toolbar on each redraw, including when the request ends.
+    d.fillRect(0, 80, d.width(), 90, bg);
     drawBoardButton({40, 104, 190, 54}, "登録区間", BoardIcon::Traffic,
                     trafficIncidentsPage_ ? panel : selectedControl, trafficIncidentsPage_ ? white : bg);
     drawBoardButton({244, 104, 230, 54}, "事故・規制", BoardIcon::Alert,
@@ -1165,12 +1171,21 @@ class App {
     drawBoardButton({1020, 104, 220, 54}, "更新", BoardIcon::Refresh, control, white);
     const bool incident = trafficIncidentsPage_;
     const auto& common = incident ? trafficIncidents_.common : traffic_;
+    const uint32_t deadline = incident ? trafficIncidentNextFetchAt_ : trafficRouteNextFetchAt_;
+    const bool waiting = (incident ? trafficIncidentWaiting_ : trafficRouteWaiting_) &&
+      deadline && static_cast<int32_t>(deadline - millis()) > 0;
     d.fillRoundRect(40, 174, 1198, 432, 16, panel);
     d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setFont(&fonts::lgfxJapanGothic_20);
     auto drawStatus = [&](tab5::TrafficStatus status, bool valid) {
       d.setTextColor(muted, panel);
-      if (!valid) {
+      if (waiting && (!valid || status == tab5::TrafficStatus::Unavailable)) {
+        char next[24], label[96];
+        epochDateTimeText(time(nullptr) + (deadline - millis()) / 1000u, next, sizeof(next));
+        d.drawString("次回取得待ち", 72, 208);
+        snprintf(label, sizeof(label), "次回取得可能時刻 %s JST", next);
+        drawFitted(label, 72, 250, 1100);
+      } else if (!valid) {
         const bool loading = loadingMarker() != LoadingMarker::None;
         const char* label = "データを取得できませんでした";
         if (loading) {
@@ -1281,7 +1296,6 @@ class App {
     int64_t fetchedEpoch = 0, nextEpoch = 0;
     epochDateTimeText(tab5::detail::timestamp(common.fetchedAt, fetchedEpoch) ? fetchedEpoch : 0, fetched, sizeof(fetched));
     if (!tab5::detail::timestamp(common.nextFetchAt, nextEpoch)) nextEpoch = 0;
-    const uint32_t deadline = incident ? trafficIncidentNextFetchAt_ : trafficRouteNextFetchAt_;
     if (deadline && static_cast<int32_t>(deadline - millis()) > 0)
       nextEpoch = time(nullptr) + (deadline - millis()) / 1000u;
     epochDateTimeText(nextEpoch, nextFetch, sizeof(nextFetch));
@@ -2298,6 +2312,7 @@ class App {
           next->hasTrafficIncidents = previous->hasTrafficIncidents;
           next->hasTrafficProfiles = previous->hasTrafficProfiles;
           next->trafficUnauthorized = previous->trafficUnauthorized;
+          next->trafficRateLimited = previous->trafficRateLimited;
           next->trafficRetryAfter = previous->trafficRetryAfter;
           next->trafficGeneration = previous->trafficGeneration;
           next->traffic = previous->traffic;
@@ -2828,6 +2843,7 @@ class App {
       }
       const bool trafficWork = work == FavoriteWork::Traffic || work == FavoriteWork::TrafficIncidents || work == FavoriteWork::TrafficProfiles;
       if (result.status == 429 && trafficWork) {
+        message.trafficRateLimited = true;
         const uint32_t fallback = work == FavoriteWork::TrafficIncidents ? 1800 : 900;
         message.trafficRetryAfter = result.retryAfter > 0 && result.retryAfter <= 86400 ? result.retryAfter : fallback;
       } else if (result.status == 429) {
@@ -2995,6 +3011,7 @@ class App {
       message.retryAfter = 0;
       message.hasTraffic = message.hasTrafficIncidents = message.hasTrafficProfiles = false;
       message.trafficUnauthorized = false;
+      message.trafficRateLimited = false;
       message.trafficRetryAfter = 0;
       message.trafficGeneration = 0;
       resetTrafficSnapshot(message.traffic);
@@ -3425,6 +3442,7 @@ class App {
         resetTrafficSnapshot(traffic_); resetTrafficIncidents(trafficIncidents_);
         trafficRouteExpiresAt_ = trafficIncidentExpiresAt_ = trafficRouteNextFetchAt_ = trafficIncidentNextFetchAt_ = 0;
         trafficRouteExpired_ = trafficIncidentExpired_ = false;
+        trafficRouteWaiting_ = trafficIncidentWaiting_ = false;
         requestTraffic(trafficIncidentsPage_); redraw(); return;
       }
       if (y>=104 && y<160 && x>=1020) {
@@ -3859,6 +3877,10 @@ class App {
                 trafficIncidentNextFetchAt_ : trafficRouteNextFetchAt_;
             uint32_t& expiryDeadline = trafficResult == FavoriteWork::TrafficIncidents ?
                 trafficIncidentExpiresAt_ : trafficRouteExpiresAt_;
+            bool& waiting = (trafficResult == FavoriteWork::TrafficIncidents ||
+                (trafficResult == FavoriteWork::TrafficProfiles && trafficIncidentsPage_)) ?
+                trafficIncidentWaiting_ : trafficRouteWaiting_;
+            waiting = message->trafficRateLimited;
             if (message->trafficRetryAfter) nextFetchDeadline = now + message->trafficRetryAfter * 1000u;
             if (message->trafficUnauthorized) {
               resetTrafficSnapshot(traffic_);
@@ -3867,6 +3889,7 @@ class App {
               trafficRouteExpiresAt_ = trafficIncidentExpiresAt_ = 0;
               trafficRouteNextFetchAt_ = trafficIncidentNextFetchAt_ = 0;
               trafficRouteExpired_ = trafficIncidentExpired_ = false;
+              trafficRouteWaiting_ = trafficIncidentWaiting_ = false;
               repaint = true;
             } else if (message->hasTrafficProfiles) {
               trafficProfiles_ = message->trafficProfiles;
