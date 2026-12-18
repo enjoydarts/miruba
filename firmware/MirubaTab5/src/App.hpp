@@ -2149,12 +2149,14 @@ class App {
       if (c == '\n') {
         inputLine_[inputLength_] = 0;
         if (!inputOverflow_ && std::strcmp(inputLine_, "NETWORK_STATUS") == 0) {
-          Serial.printf("TAB5 NETWORK uptime_s=%lu reset=%u network_restart=%u reconnects=%u wifi=%s api=\"%s\" focus=%s fw=%s loop_stack_min=%lu\n",
+          Serial.printf("TAB5 NETWORK uptime_s=%lu reset=%u network_restart=%u reconnects=%u wifi=%s api=\"%s\" focus=%s fw=%s loop_stack_min=%lu internal_free=%lu internal_largest=%lu\n",
                         static_cast<unsigned long>(now / 1000u), unsigned(esp_reset_reason()),
                         unsigned(restartedForNetwork_), networkReconnects_.load(),
                         WiFi.status() == WL_CONNECTED ? "connected" : "offline", status_,
                         name(selection_.current()), firmwareVersion,
-                        static_cast<unsigned long>(uxTaskGetStackHighWaterMark(nullptr)));
+                        static_cast<unsigned long>(uxTaskGetStackHighWaterMark(nullptr)),
+                        static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                        static_cast<unsigned long>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
           clearInput();
           continue;
         }
@@ -2202,10 +2204,20 @@ class App {
         inputLine_[inputLength_++] = char(c);
     }
   }
+  static NetworkMessage* allocateNetworkMessage(const NetworkMessage* copy = nullptr) {
+    void* storage = heap_caps_malloc(sizeof(NetworkMessage), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!storage) return nullptr;
+    return copy ? new (storage) NetworkMessage(*copy) : new (storage) NetworkMessage{};
+  }
+  static void freeNetworkMessage(NetworkMessage* message) {
+    if (!message) return;
+    message->~NetworkMessage();
+    heap_caps_free(message);
+  }
   static void report(const NetworkMessage& message, const char* state, QueueHandle_t queue) {
     if (!queue)
       return;
-    NetworkMessage* next = new (std::nothrow) NetworkMessage(message);
+    NetworkMessage* next = allocateNetworkMessage(&message);
     if (!next)
       return;
     strlcpy(next->status, state, sizeof(next->status));
@@ -2260,10 +2272,10 @@ class App {
           next->board = previous->board;
         }
       }
-      delete previous;
+      freeNetworkMessage(previous);
     }
     if (xQueueSend(queue, &next, 0) != pdTRUE)
-      delete next;
+      freeNetworkMessage(next);
   }
   static void networkTaskEntry(void* context) { static_cast<App*>(context)->networkLoop(); }
   static void restartForNetwork() {
@@ -2908,12 +2920,18 @@ class App {
     bool replayMode = false;
     bool summaryPending = true;
     tab5::NetworkRecovery recovery;
-    static NetworkMessage message;
+    NetworkMessage* messageStorage = nullptr;
+    while (!messageStorage) {
+      messageStorage = allocateNetworkMessage();
+      if (!messageStorage) vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    NetworkMessage& message = *messageStorage;
     DeviceConfig deviceConfig{};
     uint8_t* response =
         static_cast<uint8_t*>(heap_caps_malloc(32768, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!response) {
       report(message, "NO PSRAM", networkQueue_);
+      freeNetworkMessage(messageStorage);
       vTaskDelete(nullptr);
       return;
     }
@@ -3124,6 +3142,7 @@ class App {
       }
     }
     heap_caps_free(response);
+    freeNetworkMessage(messageStorage);
   }
 
   const WifiCredential* savedWifi(const char* ssid) const {
@@ -3982,7 +4001,7 @@ class App {
             repaint = true;
           }
         }
-        delete message;
+        freeNetworkMessage(message);
         if (repaint && wifiSettings_.page == WifiSettings::Page::Closed)
           redraw();
       }
