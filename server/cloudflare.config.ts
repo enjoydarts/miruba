@@ -46,10 +46,14 @@ export default defineConfig(({ mode }) => {
         JQUANTS_API_KEY: !paused && Number(jqRequests) > 0 ? bindings.secret() : undefined,
         WEATHER_DEVICE_ID: live && process.env.WEATHER_DEVICE_ID
           ? bindings.text(process.env.WEATHER_DEVICE_ID) : undefined,
+        WEATHER_DEVICE_IDS: live && process.env.WEATHER_DEVICE_IDS
+          ? bindings.text(process.env.WEATHER_DEVICE_IDS) : undefined,
         VISTINK_LOCATION_ORIGIN: live && process.env.VISTINK_LOCATION_ORIGIN
           ? bindings.text(process.env.VISTINK_LOCATION_ORIGIN) : undefined,
         VISTINK_LOCATION_READ_TOKEN: live && process.env.VISTINK_LOCATION_ORIGIN &&
-          (process.env.WEATHER_DEVICE_ID || (trafficEnabled && trafficLocationMode === "nearby" && process.env.TRAFFIC_DEVICE_ID))
+          (process.env.WEATHER_DEVICE_ID || process.env.WEATHER_DEVICE_IDS ||
+            (trafficEnabled && trafficLocationMode === "nearby" &&
+              (process.env.TRAFFIC_DEVICE_ID || process.env.TRAFFIC_DEVICE_IDS)))
           ? bindings.secret() : undefined,
         JMA_OFFICE_CODE: live && process.env.JMA_OFFICE_CODE
           ? bindings.text(process.env.JMA_OFFICE_CODE) : undefined,
@@ -58,6 +62,8 @@ export default defineConfig(({ mode }) => {
         TRAFFIC_ENABLED: bindings.text(String(trafficEnabled)),
         TRAFFIC_LICENSE_CONFIRMED: bindings.text(String(live && process.env.TRAFFIC_LICENSE_CONFIRMED === "true")),
         TRAFFIC_DEVICE_ID: bindings.text(live ? process.env.TRAFFIC_DEVICE_ID ?? "" : ""),
+        TRAFFIC_DEVICE_IDS: live && process.env.TRAFFIC_DEVICE_IDS
+          ? bindings.text(process.env.TRAFFIC_DEVICE_IDS) : undefined,
         TOMTOM_API_KEY: trafficEnabled ? bindings.secret() : undefined,
         TRAFFIC_ATTRIBUTION: bindings.text(live ? process.env.TRAFFIC_ATTRIBUTION ?? "" : ""),
         TRAFFIC_ROUTE_INTERVAL_S: bindings.text(live ? process.env.TRAFFIC_ROUTE_INTERVAL_S ?? "900" : "900"),

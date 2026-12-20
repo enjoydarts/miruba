@@ -12,12 +12,14 @@ export interface Env {
   EODHD_API_TOKEN?: string;
   JQUANTS_API_KEY?: string;
   WEATHER_DEVICE_ID?: string;
+  WEATHER_DEVICE_IDS?: string;
   VISTINK_LOCATION_ORIGIN?: string;
   VISTINK_LOCATION_READ_TOKEN?: string;
   JMA_OFFICE_CODE?: string;
   JMA_AREA_CODE?: string;
   TRAFFIC_ENABLED?: string;
   TRAFFIC_DEVICE_ID?: string;
+  TRAFFIC_DEVICE_IDS?: string;
   TOMTOM_API_KEY?: string;
   TRAFFIC_LICENSE_CONFIRMED?: string;
   TRAFFIC_ATTRIBUTION?: string;

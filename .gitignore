@@ -26,3 +26,8 @@ firmware/MirubaTab5/src/generated/
 node_modules/
 .cloudflare/
 .dev.vars*
+
+# ESP-IDF dependency cache (resolved dependency locks remain tracked)
+firmware/D1001*/managed_components/
+firmware/D1001*/sdkconfig
+firmware/D1001*/sdkconfig.old

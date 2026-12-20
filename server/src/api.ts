@@ -2,7 +2,7 @@ import { favoriteQuote, loadBoard, replayNames } from "./board.ts";
 import { addFavorite, favoriteDetails, favoriteItems, favoriteJobSymbol, getFavorite, readFavoriteCache, readFavoriteCaches, removeFavorite, searchFavorites } from "./favorites.ts";
 import type { D1Database } from "./database.ts";
 import type { Env } from "./env.ts";
-import { getDetailedWeather, getWeather, getWeatherJmaOverview } from "./weather.ts";
+import { canReadWeather, getDetailedWeather, getWeather, getWeatherJmaOverview } from "./weather.ts";
 import { getJmaChart, replayJmaChart } from "./jma-weather.ts";
 import { getTraffic, getIncidents, getNearbyTraffic, getNearbyTrafficFull, getTrafficProfiles } from "./traffic.ts";
 
@@ -215,7 +215,7 @@ export async function serve(request: Request, env: Env, ctx: ExecutionContext) {
       return json(result ?? { version: 1, overview: null });
     }
     if (weatherChartRoute) {
-      if (env.MARKET_MODE === "live" && (!env.WEATHER_DEVICE_ID || deviceId !== env.WEATHER_DEVICE_ID)) {
+      if (env.MARKET_MODE === "live" && !canReadWeather(env, deviceId)) {
         return failure(503, "weather_unavailable");
       }
       const chart = env.MARKET_MODE === "live" ? await getJmaChart(request.url) : replayJmaChart();

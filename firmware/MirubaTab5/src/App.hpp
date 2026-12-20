@@ -1,9 +1,8 @@
 #pragma once
 
 #include <Arduino.h>
-#include <M5Unified.h>
+#include "DevicePlatform.hpp"
 #include <WiFi.h>
-#include <Wire.h>
 #include <esp_attr.h>
 #include <esp_heap_caps.h>
 #include <esp_sntp.h>
@@ -20,6 +19,8 @@
 
 #include "BoardTransport.hpp"
 #include "BoardIcons.hpp"
+#include "RenderQuality.hpp"
+#include "SmoothText.hpp"
 #include "ConfigStore.hpp"
 #include "WifiSettings.hpp"
 #include "Favorites.hpp"
@@ -31,13 +32,7 @@
 #include "generated/NetworkRecovery.hpp"
 #include "generated/Traffic.hpp"
 #include "FirmwareVersion.hpp"
-#if MIRUBA_HAS_KEYBOARD
-#include <M5UnitUnified.h>
-#include <M5UnitUnifiedKEYBOARD.h>
-#include <M5Utility.h>
 
-#include <M5HAL.hpp>
-#endif
 
 namespace miruba {
 constexpr uint32_t networkRestartSignature = 0x4D495255u;
@@ -63,8 +58,6 @@ constexpr tab5::Rect trafficAllButton{632, 424, 548, 92};
 constexpr tab5::Rect trafficBack{40, 640, 216, 64};
 constexpr tab5::Rect trafficPrevious{488, 640, 176, 64};
 constexpr tab5::Rect trafficNext{848, 640, 176, 64};
-constexpr int trafficRoadPageSize = 4;
-constexpr int trafficIncidentPageSize = 3;
 constexpr tab5::Rect trafficTile(int index) {
   return {static_cast<int16_t>(60 + index * 386), 210, 366, 154};
 }
@@ -174,7 +167,30 @@ class App {
   std::atomic<bool> weatherVisibleRequested_{false};
   enum class DrawLayout : uint8_t { Unknown, Setup, Diagnostic, Board, Weather, WeatherOverview, WeatherZoom, Traffic, FavoriteModal, FavoriteDetail, Wifi };
   DrawLayout lastDrawLayout_ = DrawLayout::Unknown;
-  M5Canvas clockLayer_{&M5.Display};
+  DevicePlatform platform_;
+  bool platformReady_ = false;
+  lgfx::LGFX_Sprite clockLayer_;
+  char clockDrawn_[20]{};
+  lgfx::LGFX_Sprite chartLayer_;
+  int64_t chartCloses_[60]{};
+  unsigned chartCount_ = 0;
+  uint32_t chartHits_ = 0, chartMisses_ = 0;
+  struct RenderTiming {
+    uint32_t count = 0, last = 0, maximum = 0;
+    uint64_t total = 0;
+    void record(uint32_t elapsed) {
+      ++count;
+      last = elapsed;
+      maximum = std::max(maximum, elapsed);
+      total += elapsed;
+    }
+  } redrawTiming_, clockTiming_, chartTiming_;
+  struct RenderTimer {
+    RenderTiming& timing;
+    uint32_t started = micros();
+    ~RenderTimer() { timing.record(micros() - started); }
+  };
+  tab5::ScreenLayout screen_ = tab5::tab5Screen;
   ConfigStore configStore_;
   DeviceConfig config_{};
   SemaphoreHandle_t configMutex_ = nullptr;
@@ -230,6 +246,10 @@ class App {
   bool touchWasDown_ = false;
   bool swallowTouch_ = false;
   int touchX_ = 0, touchY_ = 0;
+  DrawLayout touchLayout_ = DrawLayout::Unknown;
+  FavoritePage touchFavoritePage_ = FavoritePage::Closed;
+  WeatherPage touchWeatherPage_ = WeatherPage::Current;
+  TrafficPage touchTrafficPage_ = TrafficPage::Overview;
   uint32_t touchPresses_ = 0;
   uint32_t keyboardEvents_ = 0;
   int listTouchX_ = -1, listTouchY_ = -1;
@@ -240,11 +260,7 @@ class App {
   bool touchExtra_ = false;
   char status_[32] = "CONFIG REQUIRED";
   static constexpr tab5::Rect setupButton_{32, 560, 440, 80};
-#if MIRUBA_HAS_KEYBOARD
-  m5::unit::UnitUnified units_;
-  m5::unit::UnitTab5Keyboard keyboard_;
-  bool hasKeyboard_ = false;
-#endif
+
 
   static const char* name(tab5::Symbol s) {
     static const char* names[] = {"Nikkei 225", "TOPIX",     "S&P 500",   "NASDAQ Composite",
@@ -342,11 +358,11 @@ class App {
       default: return "";
     }
   }
-  static void drawLoadingSpinner(int x, int y, uint32_t now) {
+  void drawLoadingSpinner(int x, int y, uint32_t now) {
     constexpr int offsets[8][2] = {{0, -9}, {6, -6}, {9, 0}, {6, 6},
                                     {0, 9}, {-6, 6}, {-9, 0}, {-6, -6}};
     const unsigned frame = (now / 120u) % 8;
-    auto& display = M5.Display;
+    auto& display = platform_.displayRegion(x - 11, y - 11, 23, 23);
     for (unsigned i = 0; i < 8; ++i) {
       const unsigned point = (frame + i) % 8;
       const uint16_t shade = i < 3 ? blue : i < 5 ? muted : control;
@@ -400,15 +416,15 @@ class App {
     }
 
     if (drawLabel)
-      drawBoardButton(tab5::refresh, "取得中", BoardIcon::None, control, white);
-    drawLoadingSpinner(tab5::refresh.x + 22, tab5::refresh.y + 32, now);
+      drawBoardButton(screen_.footer(tab5::refresh), "取得中", BoardIcon::None, control, white);
+    drawLoadingSpinner(screen_.footer(tab5::refresh).x + 22, screen_.footer(tab5::refresh).y + 32, now);
     if (drawnLoading_ == LoadingMarker::EmptyQuote) {
       if (drawLabel) {
-        auto& display = M5.Display;
+        auto& display = platform_.display();
         display.setTextDatum(lgfx::textdatum_t::middle_left);
         display.setFont(&fonts::lgfxJapanGothic_20);
         display.setTextColor(muted, panel);
-        display.drawString("データ取得中", 94, 307);
+        smoothfont::drawNative(display, "データ取得中", 94, 307);
       }
       drawLoadingSpinner(72, 307, now);
     } else if (drawnLoading_ == LoadingMarker::EmptyWeather) {
@@ -455,6 +471,8 @@ class App {
   // Fit text to its column while always restoring the scale for subsequent drawing.
   static int drawFitted(lgfx::LGFXBase& d, const char* text, int x, int y, int width, float preferred = 1.0f) {
     d.setTextSize(1);
+    int smoothAdvance = 0;
+    if (smoothfont::drawFitted(d, text, x, y, width, preferred, smoothAdvance)) return smoothAdvance;
     const int measured = d.textWidth(text);
     const float scale = std::min(preferred, float(width) / std::max(1, measured));
     d.setTextSize(scale);
@@ -462,8 +480,8 @@ class App {
     d.setTextSize(1);
     return advance;
   }
-  static int drawFitted(const char* text, int x, int y, int width, float preferred = 1.0f) {
-    return drawFitted(M5.Display, text, x, y, width, preferred);
+  int drawFitted(const char* text, int x, int y, int width, float preferred = 1.0f) {
+    return drawFitted(platform_.display(), text, x, y, width, preferred);
   }
   // Keep labels at the selected font size. Long company names lose their tail
   // rather than being scaled down until they become unreadable.
@@ -472,7 +490,8 @@ class App {
     d.setTextSize(1);
     const int fullWidth = d.textWidth(text);
     if (fullWidth <= width) {
-      const int advance = d.drawString(text, x, y);
+      int advance = 0;
+      if (!smoothfont::drawFitted(d, text, x, y, width, 1, advance)) advance = d.drawString(text, x, y);
       d.setTextSize(1);
       return advance;
     }
@@ -501,12 +520,13 @@ class App {
       offset += count;
     }
     std::memcpy(clipped + used, suffix, sizeof(suffix));
-    const int advance = d.drawString(clipped, x, y);
+    int advance = 0;
+    if (!smoothfont::drawFitted(d, clipped, x, y, width, 1, advance)) advance = d.drawString(clipped, x, y);
     d.setTextSize(1);
     return advance;
   }
-  static int drawClipped(const char* text, int x, int y, int width) {
-    return drawClipped(M5.Display, text, x, y, width);
+  int drawClipped(const char* text, int x, int y, int width) {
+    return drawClipped(platform_.display(), text, x, y, width);
   }
   bool loadConfig() {
     const auto loaded = configStore_.load(config_);
@@ -637,13 +657,13 @@ class App {
     return generation;
   }
   void drawMarketStatus(const char* market, const tab5::Session& session, int x, int width) {
-    auto& d = M5.Display;
+    auto& d = platform_.display();
     char label[56], next[12];
     const uint16_t phaseColor = session.phase == tab5::SessionPhase::Open ? green : muted;
     d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setFont(&fonts::lgfxJapanGothic_20);
     d.setTextColor(white, bg);
-    d.drawString(market, x, 11);
+    smoothfont::drawNative(d, market, x, 11);
     d.fillRoundRect(x, 43, std::min(width, 112), 24, 8, control);
     d.setTextColor(phaseColor, control);
     drawFitted(phaseLabel(session.phase), x + 7, 46, std::min(width, 98));
@@ -655,13 +675,7 @@ class App {
       drawFitted(label, x + 116, 47, std::max(20, width - 116));
     }
   }
-  void drawClock() {
-    const bool buffered = clockLayer_.getBuffer() != nullptr;
-    lgfx::LGFXBase& d = buffered ? static_cast<lgfx::LGFXBase&>(clockLayer_) : M5.Display;
-    const int x = buffered ? 0 : 20;
-    const int y = buffered ? 0 : 8;
-    d.fillRect(x, y, 222, 46, bg);
-    d.setTextDatum(lgfx::textdatum_t::top_left);
+  void drawClock(bool force = false) {
     struct tm local{};
     const bool replay = board_.valid && board_.replay;
     bool clockReady = false;
@@ -671,28 +685,37 @@ class App {
     } else {
       clockReady = synchronizedTime(local);
     }
+    char clock[20] = "waiting";
+    if (clockReady) snprintf(clock, sizeof(clock), "%02d:%02d:%02d", local.tm_hour, local.tm_min, local.tm_sec);
+    if (!force && std::strcmp(clockDrawn_, clock) == 0) return;
+    strlcpy(clockDrawn_, clock, sizeof(clockDrawn_));
+    RenderTimer timer{clockTiming_};
+    const bool buffered = clockLayer_.getBuffer() != nullptr;
+    lgfx::LGFXBase& d = buffered ? static_cast<lgfx::LGFXBase&>(clockLayer_) : platform_.displayRegion(20, 8, 222, 46);
+    const int x = buffered ? 0 : 20;
+    const int y = buffered ? 0 : 8;
+    d.fillRect(x, y, 222, 46, bg);
+    d.setTextDatum(lgfx::textdatum_t::top_left);
     if (clockReady) {
-      char clock[20];
-      snprintf(clock, sizeof(clock), "%02d:%02d:%02d", local.tm_hour, local.tm_min, local.tm_sec);
       d.setTextColor(white, bg);
       d.setFont(&fonts::lgfxJapanGothic_40);
       drawFitted(d, clock, x + 4, y + 7, 166);
       d.setFont(&fonts::lgfxJapanGothic_20);
       d.setTextColor(muted, bg);
-      d.drawString("JST", x + 178, y + 22);
+      smoothfont::drawNative(d, "JST", x + 178, y + 22);
     } else {
       d.setFont(&fonts::lgfxJapanGothic_20);
       d.setTextColor(muted, bg);
-      d.drawString("NTP 同期待ち", x + 4, y + 17);
+      smoothfont::drawNative(d, "NTP 同期待ち", x + 4, y + 17);
     }
     if (buffered)
-      clockLayer_.pushSprite(20, 8);
+      clockLayer_.pushSprite(&platform_.displayRegion(20, 8, 222, 46), 20, 8);
   }
   void drawHeader() {
-    auto& d = M5.Display;
+    auto& d = platform_.display();
     d.fillRect(0, 0, 888, 80, bg);
     const bool replay = board_.valid && board_.replay;
-    drawClock();
+    drawClock(true);
 
     drawBoardButton(marketNav, "相場", BoardIcon::Market,
                     !weatherMode_ && !trafficMode_ ? selectedControl : control,
@@ -730,12 +753,12 @@ class App {
       d.setTextDatum(lgfx::textdatum_t::middle_left);
       d.setFont(&fonts::lgfxJapanGothic_20);
       d.setTextColor(white, bg);
-      d.drawString("交通情報", 600, 39);
+      smoothfont::drawNative(d, "交通情報", 600, 39);
       const bool replayTraffic = trafficData().common.valid && trafficData().common.mode == tab5::TrafficMode::Replay;
       d.setTextColor(replayTraffic ? amber : muted, bg);
-      d.drawString(replayTraffic ? "REPLAY" : "LIVE", 748, 39);
+      smoothfont::drawNative(d, replayTraffic ? "REPLAY" : "LIVE", 748, 39);
       d.setTextColor(muted, bg);
-      d.drawString("高速道路", 884, 39);
+      smoothfont::drawNative(d, "高速道路", 884, 39);
     } else {
       drawMarketStatus("東京", board_.jp, 590, 138);
       drawMarketStatus("米国", board_.us, 736, 146);
@@ -750,18 +773,18 @@ class App {
       batterySampledAt_ = now;
       const int oldPercent = batteryPercent_;
       const bool oldCharging = batteryCharging_;
-      const float voltageMv = M5.Power.getBatteryVoltage();
-      batteryPercent_ = voltageMv >= 5500.0f && voltageMv <= 9000.0f ? M5.Power.getBatteryLevel() : -1;
-      batteryCharging_ = M5.Power.isCharging();
+      const auto power = platform_.battery();
+      batteryPercent_ = power.percent;
+      batteryCharging_ = power.charging;
       batteryDisplayDirty_ = batteryDisplayDirty_ || oldPercent != batteryPercent_ || oldCharging != batteryCharging_;
     }
     if (!forceDraw && !batteryDisplayDirty_) return;
-    auto& d = M5.Display;
+    const int x = zoomed ? 30 : 258, y = zoomed ? screen_.height - 50 : 60;
+    auto& d = platform_.displayRegion(x, y, 125, 26);
     constexpr uint16_t surface = bg;
     d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setFont(&fonts::lgfxJapanGothic_20);
     d.setTextColor(muted, surface);
-    const int x = zoomed ? 30 : 258, y = zoomed ? 670 : 60;
     d.fillRect(x, y, 125, 26, surface);
     d.drawRoundRect(x, y + 3, 22, 12, 2, muted);
     d.fillRect(x + 22, y + 6, 3, 6, muted);
@@ -770,7 +793,7 @@ class App {
     char label[16];
     if (batteryPercent_ >= 0) snprintf(label, sizeof(label), "%d%%", batteryPercent_);
     else strlcpy(label, "--%", sizeof(label));
-    d.drawString(label, x + 32, y);
+    smoothfont::drawNative(d, label, x + 32, y);
     if (batteryCharging_) {
       const int bx = x + 87, by = y + 4;
       d.fillTriangle(bx + 5, by, bx, by + 8, bx + 5, by + 8, amber);
@@ -779,18 +802,18 @@ class App {
     batteryDisplayDirty_ = false;
   }
   void drawFX() {
-    auto& d = M5.Display;
+    auto& d = platform_.display();
     constexpr uint16_t card = 0x1106; // #102337
     d.fillRoundRect(888, 0, 368, 80, 10, card);
     d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setFont(&fonts::lgfxJapanGothic_20);
     d.setTextColor(muted, card);
-    d.drawString("USD/JPY", 908, 10);
+    smoothfont::drawNative(d, "USD/JPY", 908, 10);
 
     const int index = board_.quoteIndex(tab5::Symbol::USDJPY);
     if (index < 0 || !board_.quotes[index].hasPrice) {
       d.setTextColor(muted, card);
-      d.drawString("取得待ち", 908, 49);
+      smoothfont::drawNative(d, "取得待ち", 908, 49);
       return;
     }
     const auto& q = board_.quotes[index];
@@ -821,8 +844,8 @@ class App {
     return i < 0 ? nullptr : &board_.quotes[i];
   }
   void drawMain() {
-    auto& d = M5.Display;
-    d.fillRoundRect(24, 96, 704, 520, 20, panel);
+    auto& d = platform_.display();
+    d.fillRoundRect(24, 96, 704, screen_.height - 200, 20, panel);
     d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setTextColor(white, panel);
     const auto symbol = selection_.current();
@@ -833,7 +856,7 @@ class App {
       drawClipped(title, 52, 103, 648);
       d.setFont(&fonts::lgfxJapanGothic_20);
       d.setTextColor(muted, panel);
-      d.drawString(code, 54, 143);
+      smoothfont::drawNative(d, code, 54, 143);
     } else {
       d.setFont(&fonts::lgfxJapanGothic_40);
       const int nameWidth = drawFitted(title, 52, 107, 355);
@@ -895,78 +918,127 @@ class App {
     drawChart(q);
   }
 
-  void drawChart(const tab5::Quote* q) {
-    auto& d = M5.Display;
-    constexpr int x = 60, y = 419, width = 628, height = 132;
-    constexpr uint16_t fill = 0x196D;
-    d.setTextDatum(lgfx::textdatum_t::top_left);
-    d.setFont(&fonts::lgfxJapanGothic_20);
-    d.setTextColor(muted, panel);
-    if (!q || q->seriesCount == 0) {
-      d.drawString(favoriteViewing_ && favoriteQuoteLoading_ ? "価格・チャート取得中..." :
-                   favoriteViewing_ && favoriteQuoteFailed_ ? "取得失敗  再取得してください" :
-                   "確定日足なし", 52, 364);
-      return;
-    }
-    const unsigned count = std::min<unsigned>(q->seriesCount, unsigned(period_));
-    const unsigned start = q->seriesCount - count;
-    char label[40];
-    snprintf(label, sizeof(label), "確定日足   %u日", count);
-    d.setFont(&fonts::lgfxJapanGothic_16);
-    d.drawString(label, 52, 364);
-    int64_t low = q->series[start].close, high = low;
-    for (unsigned i = start + 1; i < q->seriesCount; ++i) {
-      low = std::min(low, q->series[i].close);
-      high = std::max(high, q->series[i].close);
+  static constexpr int chartX = 60, chartY = 419, chartWidth = 628, chartMargin = 6;
+
+  void drawChartPlot(lgfx::LGFXBase& d, int x, int y, int height,
+                     const tab5::Point* points, unsigned count) {
+    int64_t low = points[0].close, high = low;
+    for (unsigned i = 1; i < count; ++i) {
+      low = std::min(low, points[i].close);
+      high = std::max(high, points[i].close);
     }
     const int64_t padding = std::max<int64_t>(1, (high - low) / 10);
     low -= padding;
     high += padding;
     const auto pointX = [count](unsigned i) {
-      return count == 1 ? x + width / 2 : x + int(i * width / (count - 1));
+      return count == 1 ? chartWidth / 2 : int(i * chartWidth / (count - 1));
     };
-    const auto pointY = [q, start, low, high](unsigned i) {
-      return y + height - int((q->series[start + i].close - low) * height / (high - low));
+    const auto pointY = [points, low, high, height](unsigned i) {
+      return height - int((points[i].close - low) * height / (high - low));
     };
-    for (unsigned i = 1; i < count; ++i) {
-      const int x1 = pointX(i - 1), x2 = pointX(i);
-      const int y1 = pointY(i - 1), y2 = pointY(i);
-      d.fillTriangle(x1, y1, x2, y2, x2, y + height, fill);
-      d.fillTriangle(x1, y1, x2, y + height, x1, y + height, fill);
+
+    d.startWrite();
+    if (count > 1) {
+      // The area under the curve uses a single high-precision color per row.
+      // Quantize its four dither phases once, then reuse the resulting pixels.
+      int16_t top[chartWidth + 1]{};
+      for (unsigned i = 1; i < count; ++i) {
+        const int x1 = pointX(i - 1), x2 = pointX(i);
+        const int y1 = pointY(i - 1), y2 = pointY(i);
+        for (int px = x1; px <= x2; ++px)
+          top[px] = y1 + (y2 - y1) * (px - x1) / (x2 - x1);
+      }
+      const lgfx::rgb565_t base(panel);
+      const render::Color surface{base.R8() / 255.0f, base.G8() / 255.0f, base.B8() / 255.0f};
+      const render::Color ink{0.19f, 0.49f, 0.76f, 0.32f};
+      const std::vector<render::Stop> stops{{0, render::over(ink, surface)}, {1, surface}};
+      lgfx::rgb565_t row[chartWidth + 1];
+      for (int py = 0; py <= height; ++py) {
+        const auto shade = render::sample(stops, float(py) / height);
+        uint16_t colors[4];
+        for (int phase = 0; phase < 4; ++phase)
+          colors[phase] = render::rgb565(shade, chartX + phase, chartY + py);
+        for (int px = 0; px <= chartWidth; ++px)
+          row[px] = py >= top[px] ? colors[px & 3] : panel;
+        d.pushImage(x, y + py, chartWidth + 1, 1, row);
+      }
     }
     for (int grid = 0; grid < 3; ++grid) {
       const int gridY = y + grid * height / 2;
-      for (int left = x; left < x + width; left += 10)
-        d.drawFastHLine(left, gridY, std::min(4, x + width - left), line);
+      for (int left = x; left < x + chartWidth; left += 10)
+        d.drawFastHLine(left, gridY, std::min(4, x + chartWidth - left), line);
     }
     for (unsigned i = 0; i < count; ++i) {
-      const int px = pointX(i), py = pointY(i);
+      const int px = x + pointX(i), py = y + pointY(i);
       if (i > 0)
-        d.drawWideLine(pointX(i - 1), pointY(i - 1), px, py, 1.8f, blue);
+        d.drawWideLine(x + pointX(i - 1), y + pointY(i - 1), px, py, 1.8f, blue);
       if (count <= 6) {
-        d.fillCircle(px, py, 5, blue);
-        d.fillCircle(px, py, 3, panel);
+        d.fillSmoothCircle(px, py, 5, blue);
+        d.fillSmoothCircle(px, py, 3, panel);
       }
+    }
+    d.endWrite();
+  }
+
+  void drawChart(const tab5::Quote* q) {
+    RenderTimer timer{chartTiming_};
+    auto& d = platform_.display();
+    const int height = 132 + screen_.height - 720;
+    d.setTextDatum(lgfx::textdatum_t::top_left);
+    d.setFont(&fonts::lgfxJapanGothic_20);
+    d.setTextColor(muted, panel);
+    if (!q || q->seriesCount == 0) {
+      smoothfont::drawNative(d, favoriteViewing_ && favoriteQuoteLoading_ ? "価格・チャート取得中..." :
+                   favoriteViewing_ && favoriteQuoteFailed_ ? "取得失敗  再取得してください" :
+                   "確定日足なし", 52, 364);
+      return;
+    }
+    const unsigned count = std::min<unsigned>(q->seriesCount, unsigned(period_));
+    const auto* points = q->series + q->seriesCount - count;
+    char label[40];
+    snprintf(label, sizeof(label), "確定日足   %u日", count);
+    d.setFont(&fonts::lgfxJapanGothic_16);
+    drawFitted(d, label, 52, 364, 200);
+
+    if (chartLayer_.getBuffer()) {
+      bool same = chartCount_ == count;
+      for (unsigned i = 0; same && i < count; ++i) same = chartCloses_[i] == points[i].close;
+      if (same) {
+        ++chartHits_;
+      } else {
+        ++chartMisses_;
+        chartLayer_.fillScreen(panel);
+        drawChartPlot(chartLayer_, chartMargin, chartMargin, height, points, count);
+        for (unsigned i = 0; i < count; ++i) chartCloses_[i] = points[i].close;
+        chartCount_ = count;
+      }
+      chartLayer_.pushSprite(&d, chartX - chartMargin, chartY - chartMargin);
+    } else {
+      ++chartMisses_;
+      drawChartPlot(d, chartX, chartY, height, points, count);
+    }
+    for (unsigned i = 0; i < count; ++i) {
       if (count <= 6 || i == 0 || i == count / 2 || i == count - 1) {
-        const int32_t day = q->series[start + i].day;
+        const int px = chartX + (count == 1 ? chartWidth / 2 : int(i * chartWidth / (count - 1)));
+        const int32_t day = points[i].day;
         char date[8];
         snprintf(date, sizeof(date), "%02d/%02d", int((day / 100) % 100), int(day % 100));
         d.setTextDatum(lgfx::textdatum_t::middle_center);
         d.setFont(&fonts::lgfxJapanGothic_20);
         d.setTextColor(muted, panel);
-        d.drawString(date, px, 579);
+        drawFitted(d, date, px, screen_.height - 141, 90);
       }
     }
   }
 
   void drawRows() {
-    auto& d = M5.Display;
+    auto& d = platform_.display();
     const auto rows = tab5::visibleRows(selection_.current(), board_.extraUS);
     const int marketPages = std::max(1, rows.pageCount());
     const bool showingFavorites = page_ >= marketPages;
     const int favoritePage = page_ - marketPages;
     for (int row = 0; row < 5; ++row) {
-      const auto rect = tab5::row(row);
+      const auto rect = tab5::row(row, screen_);
       d.fillRoundRect(rect.x, rect.y, rect.w, rect.h, 14, panel);
       if (showingFavorites) {
         const int index = favoritePage * 5 + row;
@@ -1112,7 +1184,7 @@ class App {
 
   void drawWeatherWrapped(const char* text, int x, int y, int width, int lineHeight, int maxLines) {
     if (!text || !*text) return;
-    auto& d = M5.Display;
+    auto& d = platform_.display();
     const auto* bytes = reinterpret_cast<const unsigned char*>(text);
     const size_t length = strlen(text);
     size_t offset = 0;
@@ -1127,12 +1199,12 @@ class App {
         used += n; offset += n;
       }
       if (!used && offset < length) { ++offset; continue; }
-      d.drawString(lineText, x, y + lineNo * lineHeight);
+      smoothfont::drawNative(d, lineText, x, y + lineNo * lineHeight);
     }
   }
 
   void drawWeatherTabs() {
-    auto& d = M5.Display;
+    auto& d = platform_.display();
     constexpr int xs[] = {40, 280, 520, 760, 1000};
     const char* labels[] = {"現在", "時間別", "週間", "概況", "天気図"};
     for (int i = 0; i < 5; ++i) {
@@ -1141,7 +1213,7 @@ class App {
       d.setTextDatum(lgfx::textdatum_t::middle_center);
       d.setFont(&fonts::lgfxJapanGothic_24);
       d.setTextColor(selected ? bg : white, selected ? selectedControl : panel);
-      d.drawString(labels[i], xs[i] + 112, 131);
+      smoothfont::drawNative(d, labels[i], xs[i] + 112, 131);
     }
   }
 
@@ -1170,7 +1242,7 @@ class App {
 
   int trafficPageCount() const {
     const int count = trafficPage_ == TrafficPage::Roads ? trafficData().roadCount : visibleTrafficIncidentCount();
-    const int pageSize = trafficPage_ == TrafficPage::Roads ? trafficRoadPageSize : trafficIncidentPageSize;
+    const int pageSize = trafficPage_ == TrafficPage::Roads ? screen_.trafficRoadRows() : screen_.trafficIncidentRows();
     return std::max(1, (count + pageSize - 1) / pageSize);
   }
 
@@ -1183,7 +1255,7 @@ class App {
   }
 
   void drawTrafficOverview() {
-    auto& d = M5.Display;
+    auto& d = platform_.display();
     const struct { const char* label; BoardIcon icon; uint32_t count; uint16_t color; } tiles[] = {
       {"渋滞", BoardIcon::Jam, trafficData().congestion, amber},
       {"事故", BoardIcon::Accident, trafficData().accident, red},
@@ -1197,7 +1269,7 @@ class App {
       d.setTextDatum(lgfx::textdatum_t::top_left);
       d.setFont(&fonts::lgfxJapanGothic_32);
       d.setTextColor(white, control);
-      d.drawString(tile.label, rect.x + 68, rect.y + 20);
+      smoothfont::drawNative(d, tile.label, rect.x + 68, rect.y + 20);
       char value[20];
       snprintf(value, sizeof(value), "%lu件", static_cast<unsigned long>(tile.count));
       d.setFont(&fonts::lgfxJapanGothic_40);
@@ -1209,9 +1281,9 @@ class App {
   }
 
   void drawTrafficRoads() {
-    auto& d = M5.Display;
-    const int start = trafficListPage_ * trafficRoadPageSize;
-    const int end = std::min<int>(trafficData().roadCount, start + trafficRoadPageSize);
+    auto& d = platform_.display();
+    const int start = trafficListPage_ * screen_.trafficRoadRows();
+    const int end = std::min<int>(trafficData().roadCount, start + screen_.trafficRoadRows());
     for (int i = start; i < end; ++i) {
       const auto& road = trafficData().roads[i];
       const auto rect = trafficRoadRow(i - start);
@@ -1251,12 +1323,12 @@ class App {
     if (!trafficData().roadCount) {
       d.setFont(&fonts::lgfxJapanGothic_32);
       d.setTextColor(muted, panel);
-      d.drawString("周辺高速に報告なし", 62, 322);
+      smoothfont::drawNative(d, "周辺高速に報告なし", 62, 322);
     }
   }
 
   void drawTrafficIncidents() {
-    auto& d = M5.Display;
+    auto& d = platform_.display();
     const char* title = trafficRoadNumber_[0] ? trafficRoadNumber_ :
         trafficCategoryFilter_ == 1 ? "渋滞" : trafficCategoryFilter_ == 2 ? "事故" :
         trafficCategoryFilter_ == 3 ? "規制" : "すべての報告";
@@ -1268,9 +1340,9 @@ class App {
     char total[24];
     snprintf(total, sizeof(total), "%u件", static_cast<unsigned>(count));
     d.setTextDatum(lgfx::textdatum_t::top_right);
-    d.drawString(total, 1210, 184);
-    const int start = trafficListPage_ * trafficIncidentPageSize;
-    const int end = std::min<int>(count, start + trafficIncidentPageSize);
+    smoothfont::drawNative(d, total, 1210, 184);
+    const int start = trafficListPage_ * screen_.trafficIncidentRows();
+    const int end = std::min<int>(count, start + screen_.trafficIncidentRows());
     int visible = 0;
     for (const auto& item : trafficData().items) {
       if (!trafficMatches(item)) continue;
@@ -1327,24 +1399,24 @@ class App {
       d.setFont(&fonts::lgfxJapanGothic_32);
       d.setTextDatum(lgfx::textdatum_t::top_left);
       d.setTextColor(muted, panel);
-      d.drawString("該当する報告はありません", 62, 322);
+      smoothfont::drawNative(d, "該当する報告はありません", 62, 322);
     }
   }
 
   void drawTraffic() {
-    auto& d = M5.Display;
+    auto& d = platform_.display();
     d.fillRect(0, 80, d.width(), 90, bg);
     const char* pageLabel = trafficPage_ == TrafficPage::Overview ? "交通の概要" :
         trafficPage_ == TrafficPage::Roads ? "周辺高速" : trafficRoadNumber_[0] ? "道路の詳細" : "事故・規制";
     d.setTextDatum(lgfx::textdatum_t::middle_left);
     d.setFont(&fonts::lgfxJapanGothic_32);
     d.setTextColor(white, bg);
-    d.drawString(pageLabel, 56, 132);
+    smoothfont::drawNative(d, pageLabel, 56, 132);
     drawBoardButton(trafficRefresh, "更新", BoardIcon::Refresh, control, white);
     const auto& common = trafficData().common;
     const uint32_t deadline = trafficIncidentNextFetchAt_;
     const bool waiting = trafficIncidentWaiting_ && deadline && static_cast<int32_t>(deadline - millis()) > 0;
-    d.fillRoundRect(40, 174, 1198, 432, 16, panel);
+    d.fillRoundRect(40, 174, 1198, 432 + screen_.height - 720, 16, panel);
     d.setTextDatum(lgfx::textdatum_t::top_left);
     if (!trafficDataReady()) {
       d.setFont(&fonts::lgfxJapanGothic_32);
@@ -1352,16 +1424,16 @@ class App {
       const bool loading = loadingMarker() != LoadingMarker::None;
       const char* title = common.status == tab5::TrafficStatus::Disabled ? "交通データは未設定です" :
           loading ? "周辺の交通情報を取得中" : waiting ? "次回の取得を待っています" : "交通データを取得できません";
-      d.drawString(title, 76, 224);
+      smoothfont::drawNative(d, title, 76, 224);
       d.setFont(&fonts::lgfxJapanGothic_28);
       d.setTextColor(muted, panel);
       if (waiting) {
         char next[24], label[64];
         epochDateTimeText(time(nullptr) + (deadline - millis()) / 1000u, next, sizeof(next));
         snprintf(label, sizeof(label), "次回取得 %s JST", next);
-        d.drawString(label, 78, 282);
+        smoothfont::drawNative(d, label, 78, 282);
       } else if (!loading && common.status != tab5::TrafficStatus::Disabled) {
-        d.drawString("位置情報とネットワークを確認してください", 78, 282);
+        smoothfont::drawNative(d, "位置情報とネットワークを確認してください", 78, 282);
       }
     } else if (trafficPage_ == TrafficPage::Overview) {
       drawTrafficOverview();
@@ -1383,16 +1455,16 @@ class App {
              common.valid && common.mode == tab5::TrafficMode::Replay ? "REPLAY" : "LIVE",
              fetched, nextFetch, common.attribution[0] ? common.attribution : "TomTom",
              waiting ? "  更新待ち" : "");
-    drawFitted(footer, 62, 576, 1140);
+    drawFitted(footer, 62, screen_.height - 144, 1140);
   }
 
-  static bool nextJmaLine(const char* text, size_t length, size_t& offset, size_t& start,
+  bool nextJmaLine(const char* text, size_t length, size_t& offset, size_t& start,
                          size_t& end, char* output, size_t outputSize) {
     if (offset >= length || !output || outputSize < 2) return false;
     start = offset;
     size_t used = 0;
     output[0] = 0;
-    auto& d = M5.Display;
+    auto& d = platform_.display();
     while (offset < length) {
       if (text[offset] == '\n') { ++offset; break; }
       const unsigned char ch = static_cast<unsigned char>(text[offset]);
@@ -1410,20 +1482,20 @@ class App {
   }
 
   void drawJmaOverviewPage() {
-    auto& d = M5.Display;
-    d.fillRoundRect(40, 194, 1198, 396, 16, panel);
+    auto& d = platform_.display();
+    d.fillRoundRect(40, 194, 1198, screen_.height - 324, 16, panel);
     d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setFont(&fonts::lgfxJapanGothic_32);
     d.setTextColor(blue, panel);
-    d.drawString("気象庁 天気概況", 68, 212);
+    smoothfont::drawNative(d, "気象庁 天気概況", 68, 212);
     if (!jmaOverviewLoaded_) {
       d.setFont(&fonts::lgfxJapanGothic_24);
       d.setTextColor(jmaOverviewFailed_ ? amber : muted, panel);
-      d.drawString(jmaOverviewFailed_ ? "概況を取得できません" : "概況を取得しています", 68, 286);
+      smoothfont::drawNative(d, jmaOverviewFailed_ ? "概況を取得できません" : "概況を取得しています", 68, 286);
     } else if (!jmaOverview_.valid) {
       d.setFont(&fonts::lgfxJapanGothic_24);
       d.setTextColor(muted, panel);
-      d.drawString("この地域の天気概況はありません", 68, 286);
+      smoothfont::drawNative(d, "この地域の天気概況はありません", 68, 286);
     } else {
       char issued[112], issuedTime[32];
       epochDateTimeText(jmaOverview_.issuedAtEpoch, issuedTime, sizeof(issuedTime));
@@ -1438,7 +1510,7 @@ class App {
       char scratchLine[256]{};
       d.setFont(&fonts::lgfxJapanGothic_28);
       while (nextJmaLine(text, length, offset, start, end, scratchLine, sizeof(scratchLine))) ++lineCount;
-      constexpr uint8_t linesPerPage = 6;
+      const uint8_t linesPerPage = 6 + (screen_.height - 720) / 42;
       const uint16_t pageCount = std::max<uint16_t>(1, (lineCount + linesPerPage - 1) / linesPerPage);
       jmaOverviewPage_ = std::min<uint16_t>(jmaOverviewPage_, pageCount - 1);
       const size_t first = size_t(jmaOverviewPage_) * linesPerPage;
@@ -1448,16 +1520,16 @@ class App {
         if (!nextJmaLine(text, length, offset, start, end, scratchLine, sizeof(scratchLine))) break;
       for (size_t lineNo = first; lineNo < lineCount && lineNo < first + linesPerPage; ++lineNo) {
         if (!nextJmaLine(text, length, offset, start, end, scratchLine, sizeof(scratchLine))) break;
-        d.drawString(scratchLine, 68, 286 + int(lineNo - first) * 42);
+        smoothfont::drawNative(d, scratchLine, 68, 286 + int(lineNo - first) * 42);
       }
       char pageLabel[24];
       snprintf(pageLabel, sizeof(pageLabel), "%u / %u", unsigned(jmaOverviewPage_ + 1), unsigned(pageCount));
       d.setFont(&fonts::lgfxJapanGothic_20);
       d.setTextColor(muted, panel);
       d.setTextDatum(lgfx::textdatum_t::middle_center);
-      d.drawString(pageLabel, 640, 558);
-      drawBoardButton({72, 540, 190, 48}, "前へ", BoardIcon::Back, control, white);
-      drawBoardButton({1016, 540, 190, 48}, "次へ", BoardIcon::None, control, white);
+      smoothfont::drawNative(d, pageLabel, 640, screen_.height - 162);
+      drawBoardButton(screen_.bottomAligned({72, 540, 190, 48}), "前へ", BoardIcon::Back, control, white);
+      drawBoardButton(screen_.bottomAligned({1016, 540, 190, 48}), "次へ", BoardIcon::None, control, white);
     }
     drawBoardButton({1016, 204, 190, 46}, "更新", BoardIcon::Refresh, control, white);
   }
@@ -1478,7 +1550,7 @@ class App {
     const float scale = std::min(float(bounds.w) / width, float(bounds.h) / height);
     const int x = bounds.x + (bounds.w - int(width * scale)) / 2;
     const int y = bounds.y + (bounds.h - int(height * scale)) / 2;
-    auto& d = M5.Display;
+    auto& d = platform_.display();
     d.setClipRect(bounds.x, bounds.y, bounds.w, bounds.h);
     const bool drawn = d.drawPng(bytes, static_cast<uint32_t>(jmaChartLength_),
                                  x, y, 0, 0, 0, 0, scale, scale);
@@ -1487,9 +1559,9 @@ class App {
   }
 
   void drawJmaChartPage() {
-    auto& d = M5.Display;
-    d.fillRoundRect(40, 166, 1198, 450, 16, panel);
-    jmaChartDrawOk_ = drawJmaChartImage({324, 170, 632, 442});
+    auto& d = platform_.display();
+    d.fillRoundRect(40, 166, 1198, screen_.height - 270, 16, panel);
+    jmaChartDrawOk_ = drawJmaChartImage({324, 170, 632, static_cast<int16_t>(screen_.height - 278)});
     drawBoardButton({54, 176, 270, 52}, "拡大", BoardIcon::None, control, white);
     drawBoardButton({956, 176, 250, 52}, favoriteWork_ == FavoriteWork::JmaChart ? "取得中" : "更新",
                     BoardIcon::Refresh, control, white);
@@ -1509,15 +1581,15 @@ class App {
       d.setTextDatum(lgfx::textdatum_t::middle_center);
       d.setFont(&fonts::lgfxJapanGothic_24);
       d.setTextColor(jmaChartFailed_ || jmaChartLoaded_ ? amber : muted, panel);
-      d.drawString(jmaChartLoaded_ ? "天気図を表示できません" :
+      smoothfont::drawNative(d, jmaChartLoaded_ ? "天気図を表示できません" :
                    jmaChartFailed_ ? "天気図を取得できません" : "天気図を取得しています", 640, 390);
     }
   }
 
   void drawJmaChartZoomed() {
-    auto& d = M5.Display;
+    auto& d = platform_.display();
     d.fillScreen(bg);
-    jmaChartDrawOk_ = drawJmaChartImage({286, 20, 708, 680});
+    jmaChartDrawOk_ = drawJmaChartImage({286, 20, 708, static_cast<int16_t>(screen_.height - 40)});
     d.setTextDatum(lgfx::textdatum_t::middle_center);
     d.setFont(&fonts::lgfxJapanGothic_24);
     d.setTextColor(white, bg);
@@ -1541,14 +1613,14 @@ class App {
   }
 
   void drawWeather() {
-    auto& d = M5.Display;
-    d.fillRect(24, 88, 1232, 536, bg);
+    auto& d = platform_.display();
+    d.fillRect(24, 88, 1232, screen_.height - 184, bg);
     drawWeatherTabs();
     if (!weatherLoaded_ && weatherPage_ <= WeatherPage::Daily) {
       d.setTextDatum(lgfx::textdatum_t::middle_center);
       d.setFont(&fonts::lgfxJapanGothic_32);
       d.setTextColor(weatherFailed_ ? amber : muted, bg);
-      d.drawString(weatherFailed_ ? "天気を取得できません" : "天気を取得しています", 640, 372);
+      smoothfont::drawNative(d, weatherFailed_ ? "天気を取得できません" : "天気を取得しています", 640, 372);
       return;
     }
     d.setTextDatum(lgfx::textdatum_t::top_left);
@@ -1565,14 +1637,14 @@ class App {
     const char* state = weatherFailed_ ? "再取得に失敗。前回の情報を表示中" :
                         weather_.status == WeatherData::Status::Ok ? "最新" :
                         weather_.status == WeatherData::Status::Partial ? "一部の情報を表示中" : "取得できません";
-    d.drawString(state, 40, 166);
+    smoothfont::drawNative(d, state, 40, 166);
     if (weather_.hasLocation) {
       char observed[32], observedLabel[64];
       epochText(weather_.observedAtEpoch, observed, sizeof(observed));
       snprintf(observedLabel, sizeof(observedLabel), "位置確認 %s JST", observed);
       d.setTextDatum(lgfx::textdatum_t::top_right);
       d.setTextColor(muted, bg);
-      d.drawString(observedLabel, 1238, 166);
+      smoothfont::drawNative(d, observedLabel, 1238, 166);
     }
     d.setTextDatum(lgfx::textdatum_t::top_left);
     if (weatherPage_ == WeatherPage::Current) {
@@ -1585,11 +1657,11 @@ class App {
         snprintf(temperature, sizeof(temperature), "%d°", weather_.current.temperatureC);
         snprintf(humidity, sizeof(humidity), "湿度 %d%%", weather_.current.humidityPct);
         d.setFont(&fonts::lgfxJapanGothic_40); d.setTextColor(white, panel);
-        d.drawString(temperature, 280, 300);
+        smoothfont::drawNative(d, temperature, 280, 300);
         d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(blue, panel);
-        d.drawString(weatherDescription(weather_.current.weatherCode), 280, 368);
+        smoothfont::drawNative(d, weatherDescription(weather_.current.weatherCode), 280, 368);
         d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(muted, panel);
-        d.drawString(humidity, 280, 422);
+        smoothfont::drawNative(d, humidity, 280, 422);
       char metricsLine[128];
       if (weather_.current.hasWind || weather_.current.hasGust) {
         char wind[24], gust[24];
@@ -1626,10 +1698,10 @@ class App {
       }
       } else {
         d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(muted, panel);
-        d.drawString("現在の気象情報なし", 72, 358);
+        smoothfont::drawNative(d, "現在の気象情報なし", 72, 358);
       }
       d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(blue, panel);
-      d.drawString("地域予報", 522, 216);
+      smoothfont::drawNative(d, "地域予報", 522, 216);
       if (weather_.jma.valid) {
         char issuedTime[32], issued[48];
         epochText(weather_.jma.issuedAtEpoch, issuedTime, sizeof(issuedTime));
@@ -1642,11 +1714,11 @@ class App {
         drawWeatherWrapped(weather_.jma.forecast, 522, 300, 680, 30, 3);
       } else {
         d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(muted, panel);
-        d.drawString("地域予報を取得できません", 522, 300);
+        smoothfont::drawNative(d, "地域予報を取得できません", 522, 300);
       }
       d.drawFastHLine(522, 414, 686, muted);
       d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(blue, panel);
-      d.drawString("次の3時間", 522, 424);
+      smoothfont::drawNative(d, "次の3時間", 522, 424);
       if (weather_.hourlyCount) {
         const uint8_t count = std::min<uint8_t>(3, weather_.hourlyCount);
         for (uint8_t i = 0; i < count; ++i) {
@@ -1658,7 +1730,7 @@ class App {
           snprintf(temperature, sizeof(temperature), "%d°", hour.temperatureC);
           snprintf(rain, sizeof(rain), "降水 %u%%", unsigned(hour.precipitationPct));
           d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(muted, control);
-          d.drawString(timeLabel, x + 12, 462);
+          smoothfont::drawNative(d, timeLabel, x + 12, 462);
           drawWeatherIcon(d, x + 42, 524, 50, hour.weatherCode);
           d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(white, control);
           drawFitted(temperature, x + 78, 480, 122);
@@ -1667,11 +1739,11 @@ class App {
         }
       } else {
         d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(muted, panel);
-        d.drawString("時間別予報を取得できません", 522, 468);
+        smoothfont::drawNative(d, "時間別予報を取得できません", 522, 468);
       }
     } else if (weatherPage_ == WeatherPage::Hourly) {
       d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(white, bg);
-      d.drawString("時間別予報", 40, 194);
+      smoothfont::drawNative(d, "時間別予報", 40, 194);
       for (uint8_t i = 0; i < weather_.hourlyCount && i < 8; ++i) {
         const int x = 40 + (i % 4) * 300, y = 236 + (i / 4) * 174;
         const auto& hour = weather_.hourly[i];
@@ -1681,7 +1753,7 @@ class App {
         snprintf(temperature, sizeof(temperature), "%d°", hour.temperatureC);
         snprintf(rain, sizeof(rain), "降水 %d%%", hour.precipitationPct);
         d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(muted, panel);
-        d.drawString(timeLabel, x + 18, y + 16);
+        smoothfont::drawNative(d, timeLabel, x + 18, y + 16);
         drawWeatherIcon(d, x + 62, y + 91, 72, hour.weatherCode);
         d.setFont(&fonts::lgfxJapanGothic_32); d.setTextColor(white, panel);
         drawFitted(temperature, x + 112, y + 47, 154);
@@ -1701,10 +1773,10 @@ class App {
           drawFitted(weatherDescription(hour.weatherCode), x + 112, y + 111, 154);
         }
       }
-      if (!weather_.hourlyCount) { d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(muted, bg); d.drawString("時間予報はありません", 40, 280); }
+      if (!weather_.hourlyCount) { d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(muted, bg); smoothfont::drawNative(d, "時間予報はありません", 40, 280); }
     } else {
       d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(white, bg);
-      d.drawString("週間予報", 40, 194);
+      smoothfont::drawNative(d, "週間予報", 40, 194);
       for (uint8_t i = 0; i < weather_.dailyCount && i < 5; ++i) {
         const int x = 40 + i * 240;
         const auto& day = weather_.daily[i];
@@ -1715,7 +1787,7 @@ class App {
         snprintf(rain, sizeof(rain), "降水 %d%%", day.precipitationPct);
         d.setTextDatum(lgfx::textdatum_t::middle_center);
         d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(white, panel);
-        d.drawString(dateText, x + 112, 272);
+        smoothfont::drawNative(d, dateText, x + 112, 272);
         drawWeatherIcon(d, x + 112, 365, 116, day.weatherCode);
         d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(blue, panel);
         drawFitted(weatherDescription(day.weatherCode), x + 112, 440, 188);
@@ -1730,66 +1802,68 @@ class App {
           drawFitted(wind, x + 112, 550, 208);
         }
       }
-      if (!weather_.dailyCount) { d.setTextDatum(lgfx::textdatum_t::top_left); d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(muted, bg); d.drawString("週間予報はありません", 40, 280); }
+      if (!weather_.dailyCount) { d.setTextDatum(lgfx::textdatum_t::top_left); d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(muted, bg); smoothfont::drawNative(d, "週間予報はありません", 40, 280); }
     }
   }
   void drawWeatherOverview() {
-    auto& d=M5.Display;
-    d.fillRect(24,88,1232,536,bg);
-    d.fillRoundRect(40,108,568,476,18,panel);
-    d.fillRoundRect(626,108,612,476,18,panel);
+    auto& d=platform_.display();
+    d.fillRect(24,88,1232,screen_.height - 184,bg);
+    const auto current = screen_.weatherOverviewCard(false);
+    d.fillRoundRect(current.x,current.y,current.w,current.h,18,panel);
+    const auto upcoming = screen_.weatherOverviewCard(true);
+    d.fillRoundRect(upcoming.x,upcoming.y,upcoming.w,upcoming.h,18,panel);
     d.setTextDatum(lgfx::textdatum_t::top_left); d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(muted,panel);
     drawFitted(weather_.location[0]?weather_.location:"現在地",64,128,500);
     if (!weatherLoaded_) {
       d.setTextDatum(lgfx::textdatum_t::middle_center); d.setFont(&fonts::lgfxJapanGothic_28);
-      d.setTextColor(weatherFailed_?amber:muted,panel); d.drawString(weatherFailed_?"天気を取得できません":"天気を取得中",324,340);
+      d.setTextColor(weatherFailed_?amber:muted,panel); smoothfont::drawNative(d, weatherFailed_?"天気を取得できません":"天気を取得中",324,340);
       return;
     }
     if (weather_.current.valid) {
       drawWeatherIcon(d,186,300,170,weather_.current.weatherCode);
       char temp[20]; snprintf(temp,sizeof(temp),"%d°",weather_.current.temperatureC);
-      d.setFont(&fonts::lgfxJapanGothic_40); d.setTextColor(white,panel); d.drawString(temp,310,232);
-      d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(blue,panel); d.drawString(weatherDescription(weather_.current.weatherCode),310,304);
+      d.setFont(&fonts::lgfxJapanGothic_40); d.setTextColor(white,panel); smoothfont::drawNative(d, temp,310,232);
+      d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(blue,panel); smoothfont::drawNative(d, weatherDescription(weather_.current.weatherCode),310,304);
       struct Metric { const char* label; char value[24]; uint16_t color; } metrics[4]={{"湿度",{0},0},{"風",{0},0},{"体感",{0},0},{"雨量",{0},0}};
       snprintf(metrics[0].value,sizeof(metrics[0].value),"%d%%",weather_.current.humidityPct); metrics[0].color=blue;
       if(weather_.current.hasWind) snprintf(metrics[1].value,sizeof(metrics[1].value),"%.1f m/s",weather_.current.windMpsX10/10.0); else strlcpy(metrics[1].value,"—",sizeof(metrics[1].value)); metrics[1].color=green;
       if(weather_.current.hasFeelsLike) snprintf(metrics[2].value,sizeof(metrics[2].value),"%d°",weather_.current.feelsLikeC); else strlcpy(metrics[2].value,"—",sizeof(metrics[2].value)); metrics[2].color=amber;
       if(weather_.current.hasPrecipitation) snprintf(metrics[3].value,sizeof(metrics[3].value),"%.1f mm",weather_.current.precipitationMmX10/10.0); else strlcpy(metrics[3].value,"—",sizeof(metrics[3].value)); metrics[3].color=blue;
-      for(int i=0;i<4;++i) { const int x=64+(i%2)*260,y=404+(i/2)*72; d.fillRoundRect(x,y,244,58,10,control); d.setFont(&fonts::lgfxJapanGothic_16); d.setTextColor(muted,control); d.drawString(metrics[i].label,x+12,y+7); d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(metrics[i].color,control); d.drawString(metrics[i].value,x+12,y+27); }
-    } else { d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(muted,panel); d.drawString("現在の観測値なし",66,300); }
-    d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(white,panel); d.drawString("次の時間別予報",650,128);
+      for(int i=0;i<4;++i) { const int x=64+(i%2)*260,y=404+(i/2)*72; d.fillRoundRect(x,y,244,58,10,control); d.setFont(&fonts::lgfxJapanGothic_16); d.setTextColor(muted,control); smoothfont::drawNative(d, metrics[i].label,x+12,y+7); d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(metrics[i].color,control); smoothfont::drawNative(d, metrics[i].value,x+12,y+27); }
+    } else { d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(muted,panel); smoothfont::drawNative(d, "現在の観測値なし",66,300); }
+    d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(white,panel); smoothfont::drawNative(d, "次の時間別予報",650,128);
     if(weather_.hourlyCount) for(uint8_t i=0;i<std::min<uint8_t>(6,weather_.hourlyCount);++i) {
       const auto& hour=weather_.hourly[i]; const int x=650+(i%3)*184,y=174+(i/3)*176;
       d.fillRoundRect(x,y,168,154,12,control);
       char timeLabel[8],temp[16],rain[20]; snprintf(timeLabel,sizeof(timeLabel),"%.*s",5,hour.time+11); snprintf(temp,sizeof(temp),"%d°",hour.temperatureC); snprintf(rain,sizeof(rain),"雨 %u%%",unsigned(hour.precipitationPct));
-      d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(muted,control); d.drawString(timeLabel,x+14,y+12);
+      d.setFont(&fonts::lgfxJapanGothic_20); d.setTextColor(muted,control); smoothfont::drawNative(d, timeLabel,x+14,y+12);
       drawWeatherIcon(d,x+84,y+72,70,hour.weatherCode);
-      d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(white,control); d.drawString(temp,x+14,y+104);
-      d.setFont(&fonts::lgfxJapanGothic_16); d.setTextColor(blue,control); d.drawString(rain,x+14,y+132);
+      d.setFont(&fonts::lgfxJapanGothic_24); d.setTextColor(white,control); smoothfont::drawNative(d, temp,x+14,y+104);
+      d.setFont(&fonts::lgfxJapanGothic_16); d.setTextColor(blue,control); smoothfont::drawNative(d, rain,x+14,y+132);
     }
     d.setTextDatum(lgfx::textdatum_t::top_left); d.setFont(&fonts::lgfxJapanGothic_16); d.setTextColor(muted,bg);
-    d.drawString("カードをタップして詳細を表示",44,594);
+    smoothfont::drawNative(d, "カードをタップして詳細を表示",44,screen_.height - 126);
   }
 
   void drawFavoritesPage() {
-    auto& d = M5.Display;
-    d.fillRect(24, 96, 1232, 520, bg);
+    auto& d = platform_.display();
+    d.fillRect(24, 96, 1232, screen_.height - 176, bg);
     d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setFont(&fonts::lgfxJapanGothic_32);
     d.setTextColor(white, bg);
-    d.drawString(favoritePage_ == FavoritePage::Search ? "銘柄を検索" :
+    smoothfont::drawNative(d, favoritePage_ == FavoritePage::Search ? "銘柄を検索" :
                  favoritePage_ == FavoritePage::Results ? "検索結果" :
                  favoritePage_ == FavoritePage::Detail ? "お気に入り" : "お気に入り", 40, 104);
     if (favoriteWork_ != FavoriteWork::None) {
       d.setFont(&fonts::lgfxJapanGothic_20);
       d.setTextColor(muted, bg);
-      d.drawString("取得中...", 360, 116);
+      smoothfont::drawNative(d, "取得中...", 360, 116);
     }
     if (favoritePage_ == FavoritePage::Search) {
       d.fillRoundRect(40, 158, 900, 64, 10, panel);
       d.setFont(&fonts::lgfxJapanGothic_28);
       d.setTextColor(white, panel);
-      d.drawString(favoriteQuery_[0] ? favoriteQuery_ : "ティッカーを入力", 58, 172);
+      smoothfont::drawNative(d, favoriteQuery_[0] ? favoriteQuery_ : "ティッカーを入力", 58, 172);
       static const char* keys[] = {"1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM.-_"};
       for (int row = 0; row < 4; ++row) {
         const int count = std::strlen(keys[row]);
@@ -1802,28 +1876,28 @@ class App {
           d.setTextDatum(lgfx::textdatum_t::middle_center);
           d.setFont(&fonts::lgfxJapanGothic_24);
           d.setTextColor(white, control);
-          d.drawString(String(keys[row][col]).c_str(), x + (width - 8) / 2, y + 28);
+          smoothfont::drawNative(d, String(keys[row][col]).c_str(), x + (width - 8) / 2, y + 28);
         }
       }
       drawBoardButton({940,158,286,64}, "検索", BoardIcon::None, selectedControl, bg);
-      drawBoardButton({940,560,132,56}, "消去", BoardIcon::Erase, control, white);
-      drawBoardButton({1080,560,146,56}, "戻る", BoardIcon::Back, control, white);
+      drawBoardButton(screen_.bottomAligned({940,560,132,56}), "消去", BoardIcon::Erase, control, white);
+      drawBoardButton(screen_.bottomAligned({1080,560,146,56}), "戻る", BoardIcon::Back, control, white);
       drawBoardButton({400,510,480,40}, "空白", BoardIcon::None, control, white);
       drawBoardButton({900,510,100,40}, "⌫", BoardIcon::Erase, control, white);
     } else {
       const auto& data = favoritePage_ == FavoritePage::Results ? tickerResults_ : favorites_;
       {
         const uint8_t page = favoritePage_ == FavoritePage::Results ? tickerResultsPage_ : favoriteListPage_;
-        const uint8_t perPage = favoritePage_ == FavoritePage::Results ? 8 : 6;
+        const uint8_t perPage = screen_.favoriteRows(favoritePage_ == FavoritePage::Results);
         const uint8_t pages = std::max<uint8_t>(1, (data.count + perPage - 1) / perPage);
         const uint8_t first = page * perPage;
         const uint8_t shown = std::min<uint8_t>(perPage, data.count > first ? data.count - first : 0);
         for (uint8_t row = 0; row < shown; ++row) {
           const uint8_t i = first + row;
           const bool resultRow = favoritePage_ == FavoritePage::Results;
-          const int rowHeight = resultRow ? 48 : 64;
-          const int y = 150 + int(row) * rowHeight;
-          d.fillRoundRect(40, y, 1186, rowHeight - 4, 8, panel);
+          const auto rect = screen_.favoriteRow(row, resultRow);
+          const int y = rect.y;
+          d.fillRoundRect(rect.x, y, rect.w, rect.h, 8, panel);
           d.setTextDatum(lgfx::textdatum_t::top_left);
           d.setFont(resultRow ? &fonts::lgfxJapanGothic_20 : &fonts::lgfxJapanGothic_16);
           d.setTextColor(white, panel);
@@ -1864,34 +1938,34 @@ class App {
         }
         if (!data.count) {
           d.setTextColor(muted, bg);
-          d.drawString(favoriteWork_ != FavoriteWork::None ? "検索中..." :
+          smoothfont::drawNative(d, favoriteWork_ != FavoriteWork::None ? "検索中..." :
                        favoritePage_ == FavoritePage::Results ? "一致する銘柄がありません" :
                        "登録した銘柄はありません", 48, 180);
         }
-        drawBoardButton({40,560,208,64}, "銘柄検索", BoardIcon::Search, selectedControl, bg);
+        drawBoardButton(screen_.bottomAligned({40,560,208,64}), "銘柄検索", BoardIcon::Search, selectedControl, bg);
         if (pages > 1) {
-          drawBoardButton({264,560,108,64}, "前へ", BoardIcon::Back, control, white);
-          drawBoardButton({384,560,108,64}, "次へ", BoardIcon::Compare, control, white);
+          drawBoardButton(screen_.bottomAligned({264,560,108,64}), "前へ", BoardIcon::Back, control, white);
+          drawBoardButton(screen_.bottomAligned({384,560,108,64}), "次へ", BoardIcon::Compare, control, white);
           d.setFont(&fonts::lgfxJapanGothic_16);
           d.setTextColor(muted, bg);
           char pageLabel[16];
           snprintf(pageLabel, sizeof(pageLabel), "%u / %u", unsigned(page + 1), unsigned(pages));
-          d.drawString(pageLabel, 506, 580);
+          smoothfont::drawNative(d, pageLabel, 506, screen_.height - 140);
         }
-        drawBoardButton({1040,560,216,64}, "戻る", BoardIcon::Back, control, white);
+        drawBoardButton(screen_.bottomAligned({1040,560,216,64}), "戻る", BoardIcon::Back, control, white);
       }
     }
   }
 
   void drawFavoriteDetailControls() {
-    drawBoardButton(tab5::automatic, "一覧へ", BoardIcon::Back, control, white);
-    drawBoardButton(tab5::period5, "5日", BoardIcon::Range, period_ == 5 ? selectedControl : control,
+    drawBoardButton(screen_.footer(tab5::automatic), "一覧へ", BoardIcon::Back, control, white);
+    drawBoardButton(screen_.footer(tab5::period5), "5日", BoardIcon::Range, period_ == 5 ? selectedControl : control,
                     period_ == 5 ? bg : white);
-    drawBoardButton(tab5::period20, "20日", BoardIcon::Range, period_ == 20 ? selectedControl : control,
+    drawBoardButton(screen_.footer(tab5::period20), "20日", BoardIcon::Range, period_ == 20 ? selectedControl : control,
                     period_ == 20 ? bg : white);
-    drawBoardButton(tab5::period60, "60日", BoardIcon::Range, period_ == 60 ? selectedControl : control,
+    drawBoardButton(screen_.footer(tab5::period60), "60日", BoardIcon::Range, period_ == 60 ? selectedControl : control,
                     period_ == 60 ? bg : white);
-    drawBoardButton(tab5::refresh, "再取得", BoardIcon::Refresh, control, white);
+    drawBoardButton(screen_.footer(tab5::refresh), "再取得", BoardIcon::Refresh, control, white);
     if (favoriteDetailFromBoard_) {
       const int marketPages = std::max(1, tab5::visibleRows(selection_.current(), board_.extraUS).pageCount());
       const int favoritePages = favorites_.count ? (favorites_.count + 4) / 5 : 0;
@@ -1901,18 +1975,18 @@ class App {
         snprintf(pageLabel, sizeof(pageLabel), "比較 %d/%d", page_ + 1, totalPages);
       else
         snprintf(pageLabel, sizeof(pageLabel), "お気に入り %d/%d", page_ + 1, totalPages);
-      drawBoardButton(tab5::pages, pageLabel, BoardIcon::Compare, control, white);
-      drawBoardButton(tab5::favorites, "一覧へ", BoardIcon::Back, control, white);
+      drawBoardButton(screen_.footer(tab5::pages), pageLabel, BoardIcon::Compare, control, white);
+      drawBoardButton(screen_.footer(tab5::favorites), "一覧へ", BoardIcon::Back, control, white);
     } else {
-      drawBoardButton(tab5::pages, "お気に入り", BoardIcon::Star, control, white);
-      drawBoardButton(tab5::favorites, "削除", BoardIcon::Erase, control, white);
+      drawBoardButton(screen_.footer(tab5::pages), "お気に入り", BoardIcon::Star, control, white);
+      drawBoardButton(screen_.footer(tab5::favorites), "削除", BoardIcon::Erase, control, white);
     }
-    drawBoardButton(tab5::diagnostic, "端末情報", BoardIcon::Info, control, white);
+    drawBoardButton(screen_.footer(tab5::diagnostic), "端末情報", BoardIcon::Info, control, white);
   }
 
   void drawBoardButton(tab5::Rect rect, const char* label, BoardIcon icon, uint16_t fill,
                        uint16_t ink) {
-    auto& d = M5.Display;
+    auto& d = platform_.displayRegion(rect.x, rect.y, rect.w, rect.h);
     constexpr int iconInset = 12;
     constexpr int labelInset = 40;
     constexpr int rightInset = 10;
@@ -1924,7 +1998,7 @@ class App {
     d.setTextColor(ink, fill);
     const int labelWidth = rect.w - labelInset - rightInset;
     d.setClipRect(rect.x + labelInset, rect.y, labelWidth, rect.h);
-    drawFitted(label, rect.x + labelInset + labelWidth / 2, centerY, labelWidth);
+    drawFitted(d, label, rect.x + labelInset + labelWidth / 2, centerY, labelWidth);
     d.clearClipRect();
   }
 
@@ -1934,19 +2008,19 @@ class App {
     snprintf(peekLabel, sizeof(peekLabel), "自動へ %lu秒", static_cast<unsigned long>(seconds));
     const bool automatic = selection_.mode() == tab5::Mode::Auto;
     const char* label = selection_.mode() == tab5::Mode::Peek ? peekLabel : "自動";
-    drawBoardButton(tab5::automatic, label, BoardIcon::Auto,
+    drawBoardButton(screen_.footer(tab5::automatic), label, BoardIcon::Auto,
                     automatic ? selectedControl : control, automatic ? bg : white);
   }
 
   void drawControls() {
     drawAutomaticControl();
-    drawBoardButton(tab5::period5, "5日", BoardIcon::Range,
+    drawBoardButton(screen_.footer(tab5::period5), "5日", BoardIcon::Range,
                     period_ == 5 ? selectedControl : control, period_ == 5 ? bg : white);
-    drawBoardButton(tab5::period20, "20日", BoardIcon::Range,
+    drawBoardButton(screen_.footer(tab5::period20), "20日", BoardIcon::Range,
                     period_ == 20 ? selectedControl : control, period_ == 20 ? bg : white);
-    drawBoardButton(tab5::period60, "60日", BoardIcon::Range,
+    drawBoardButton(screen_.footer(tab5::period60), "60日", BoardIcon::Range,
                     period_ == 60 ? selectedControl : control, period_ == 60 ? bg : white);
-    drawBoardButton(tab5::refresh, "再取得", BoardIcon::Refresh, control, white);
+    drawBoardButton(screen_.footer(tab5::refresh), "再取得", BoardIcon::Refresh, control, white);
     const auto rows = tab5::visibleRows(selection_.current(), board_.extraUS);
     const int marketPages = std::max(1, rows.pageCount());
     const int favoritePages = std::max(1, (favorites_.count + 4) / 5);
@@ -1956,82 +2030,83 @@ class App {
       snprintf(pageLabel, sizeof(pageLabel), "比較 %d/%d", page_ + 1, totalPages);
     else
       snprintf(pageLabel, sizeof(pageLabel), "お気に入り %d/%d", page_ + 1, totalPages);
-    drawBoardButton(tab5::pages, pageLabel, BoardIcon::Compare, control, white);
-    drawBoardButton(tab5::favorites, "お気に入り", BoardIcon::Star, control, white);
-    drawBoardButton(tab5::diagnostic, "端末情報", BoardIcon::Info, control, white);
+    drawBoardButton(screen_.footer(tab5::pages), pageLabel, BoardIcon::Compare, control, white);
+    drawBoardButton(screen_.footer(tab5::favorites), "お気に入り", BoardIcon::Star, control, white);
+    drawBoardButton(screen_.footer(tab5::diagnostic), "端末情報", BoardIcon::Info, control, white);
   }
 
   void drawWeatherControls() {
-    auto& d = M5.Display;
-    d.fillRect(24, 630, 1232, 80, bg);
-    drawBoardButton(tab5::refresh, "天気を更新", BoardIcon::Refresh, control, white);
-    drawBoardButton(tab5::diagnostic, "端末情報", BoardIcon::Info, control, white);
+    auto& d = platform_.display();
+    d.fillRect(24, screen_.height - 90, 1232, 80, bg);
+    drawBoardButton(screen_.footer(tab5::refresh), "天気を更新", BoardIcon::Refresh, control, white);
+    drawBoardButton(screen_.footer(tab5::diagnostic), "端末情報", BoardIcon::Info, control, white);
   }
   void drawTrafficControls() {
-    auto& d = M5.Display;
-    d.fillRect(24, 630, 1232, 80, bg);
+    auto& d = platform_.display();
+    d.fillRect(24, screen_.height - 90, 1232, 80, bg);
     if (trafficPage_ != TrafficPage::Overview) {
-      drawBoardButton(trafficBack, "戻る", BoardIcon::Back, control, white);
+      drawBoardButton(screen_.footer(trafficBack), "戻る", BoardIcon::Back, control, white);
       const int pages = trafficPageCount();
-      drawBoardButton(trafficPrevious, "前へ", BoardIcon::Back, control, trafficListPage_ ? white : muted);
-      drawBoardButton(trafficNext, "次へ", BoardIcon::Compare, control,
+      drawBoardButton(screen_.footer(trafficPrevious), "前へ", BoardIcon::Back, control, trafficListPage_ ? white : muted);
+      drawBoardButton(screen_.footer(trafficNext), "次へ", BoardIcon::Compare, control,
                       trafficListPage_ + 1 < pages ? white : muted);
       char page[24];
       snprintf(page, sizeof(page), "%d / %d", std::min<int>(trafficListPage_ + 1, pages), pages);
       d.setTextDatum(lgfx::textdatum_t::middle_center);
       d.setFont(&fonts::lgfxJapanGothic_28);
       d.setTextColor(white, bg);
-      drawFitted(page, 756, 672, 150);
+      drawFitted(page, 756, screen_.height - 48, 150);
     }
-    drawBoardButton(tab5::diagnostic, "端末情報", BoardIcon::Info, control, white);
+    drawBoardButton(screen_.footer(tab5::diagnostic), "端末情報", BoardIcon::Info, control, white);
   }
   void drawSetup() {
-    auto& d = M5.Display;
+    auto& d = platform_.display();
     d.fillScreen(bg);
     d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setTextColor(white, bg);
     d.setFont(&fonts::lgfxJapanGothic_32);
-    d.drawString("Miruba  初期設定", 32, 40);
+    smoothfont::drawNative(d, "Miruba  初期設定", 32, 40);
     d.setFont(&fonts::lgfxJapanGothic_24);
-    d.drawString("Wi-Fiと本番APIの初期設定", 32, 138);
+    smoothfont::drawNative(d, "Wi-Fiと本番APIの初期設定", 32, 138);
     d.setFont(&fonts::lgfxJapanGothic_20);
     d.setTextColor(muted, bg);
     if (setupHelp_) {
-      d.drawString("Wi-Fiを選んだ後、MacからUSB-Cで接続先と端末トークンを登録します。", 32, 215);
-      d.drawString("すでに設定したWi-Fiはそのまま使えます。", 32, 270);
+      smoothfont::drawNative(d, "Wi-Fiを選んだ後、MacからUSB-Cで接続先と端末トークンを登録します。", 32, 215);
+      smoothfont::drawNative(d, "すでに設定したWi-Fiはそのまま使えます。", 32, 270);
     } else {
-      d.drawString("Wi-Fiを選び、Tab5の画面からパスワードを入力してください。", 32, 215);
-      d.drawString("接続後に日本時間へ同期します。相場表示には端末登録が必要です。", 32, 270);
+      smoothfont::drawNative(d, "Wi-Fiを選び、端末の画面からパスワードを入力してください。", 32, 215);
+      smoothfont::drawNative(d, "接続後に日本時間へ同期します。相場表示には端末登録が必要です。", 32, 270);
     }
-    d.drawRoundRect(setupButton_.x, setupButton_.y, setupButton_.w, setupButton_.h, 10, muted);
+    const auto setupButton = screen_.bottomAligned(setupButton_);
+    d.drawRoundRect(setupButton.x, setupButton.y, setupButton.w, setupButton.h, 10, muted);
     d.setTextColor(white, bg);
-    d.drawString(setupHelp_ ? "戻る" : "USB設定の手順", 58, 584);
+    smoothfont::drawNative(d, setupHelp_ ? "戻る" : "USB設定の手順", 58, setupButton.y + 24);
     if (networkTask_) {
-      const auto entry = WifiSettings::Entry;
+      const auto entry = screen_.footer(WifiSettings::Entry);
       d.drawRoundRect(entry.x, entry.y, entry.w, entry.h, 9, muted);
-      d.drawString("Wi-Fi設定", entry.x + 42, entry.y + 18);
+      smoothfont::drawNative(d, "Wi-Fi設定", entry.x + 42, entry.y + 18);
     }
     drawSetupStatus();
   }
   void drawSetupStatus() {
-    auto& d = M5.Display;
+    auto& d = platform_.display();
     d.fillRect(32, 382, 1216, 96, bg);
     d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setFont(&fonts::lgfxJapanGothic_20);
     d.setTextColor(muted, bg);
     const bool connected = WiFi.status() == WL_CONNECTED;
-    d.drawString(connected ? "Wi-Fi 接続済み" : "Wi-Fi 未接続", 32, 394);
+    smoothfont::drawNative(d, connected ? "Wi-Fi 接続済み" : "Wi-Fi 未接続", 32, 394);
     struct tm local{};
     if (synchronizedTime(local)) {
       char clock[32];
       snprintf(clock, sizeof(clock), "%02d:%02d:%02d JST", local.tm_hour, local.tm_min, local.tm_sec);
-      d.drawString(clock, 32, 440);
+      smoothfont::drawNative(d, clock, 32, 440);
     } else if (connected) {
-      d.drawString("NTPで時刻を同期中", 32, 440);
+      smoothfont::drawNative(d, "NTPで時刻を同期中", 32, 440);
     }
   }
   void drawSetupClock() {
-    auto& d = M5.Display;
+    auto& d = platform_.displayRegion(32, 432, 300, 40);
     d.fillRect(32, 432, 300, 40, bg);
     d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setFont(&fonts::lgfxJapanGothic_20);
@@ -2040,31 +2115,66 @@ class App {
     if (synchronizedTime(local)) {
       char clock[32];
       snprintf(clock, sizeof(clock), "%02d:%02d:%02d JST", local.tm_hour, local.tm_min, local.tm_sec);
-      d.drawString(clock, 32, 440);
+      smoothfont::drawNative(d, clock, 32, 440);
     } else if (WiFi.status() == WL_CONNECTED) {
-      d.drawString("NTPで時刻を同期中", 32, 440);
+      smoothfont::drawNative(d, "NTPで時刻を同期中", 32, 440);
     }
   }
   void drawDiagnosticUptime() {
-    auto& d = M5.Display;
+    auto& d = platform_.displayRegion(56, 115, 800, 36);
     d.fillRect(56, 115, 800, 36, panel);
     d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setFont(&fonts::lgfxJapanGothic_24);
     d.setTextColor(white, panel);
     char line[64];
     snprintf(line, sizeof(line), "FW %s     稼働時間 %lu秒", firmwareVersion, static_cast<unsigned long>(millis() / 1000));
-    drawFitted(line, 56, 115, 800);
+    drawFitted(d, line, 56, 115, 800);
+  }
+  void drawQualitySamples(lgfx::LGFXBase& d) {
+    constexpr int sampleWidth = 344, sampleHeight = 32;
+    const std::vector<render::Stop> stops{{0, {0.05f, 0.09f, 0.15f}},
+                                          {1, {0.40f, 0.65f, 0.90f}}};
+    lgfx::rgb565_t plain[sampleWidth], dithered[4][sampleWidth];
+    for (int px = 0; px < sampleWidth; ++px) {
+      const auto color = render::sample(stops, float(px) / (sampleWidth - 1));
+      plain[px] = render::rgb565(color, px, 0, false);
+      for (int phase = 0; phase < 4; ++phase)
+        dithered[phase][px] = render::rgb565(color, 424 + px, 534 + phase);
+    }
+    for (int py = 0; py < sampleHeight; ++py) {
+      d.pushImage(56, 534 + py, sampleWidth, 1, plain);
+      d.pushImage(424, 534 + py, sampleWidth, 1, dithered[py & 3]);
+    }
+    d.setTextDatum(lgfx::textdatum_t::top_left);
+    d.setTextColor(muted, bg);
+    d.setFont(&fonts::lgfxJapanGothic_16);
+    smoothfont::drawNative(d, "RGB565", 56, 510);
+    smoothfont::drawNative(d, "ディザリング", 424, 510);
+    smoothfont::drawNative(d, "Alpha / AA", 794, 510);
+    const render::Color base{0.15f, 0.24f, 0.36f};
+    for (int i = 0; i < 5; ++i) {
+      const render::Color overlay{0.53f, 0.8f, 1.0f, i / 4.0f};
+      d.fillRect(794 + i * 34, 534, 34, sampleHeight,
+                 render::rgb565(render::over(overlay, base), 0, 0, false));
+    }
+    d.drawWideLine(990, 560, 1060, 536, 1.5f, blue);
+    d.fillSmoothCircle(1090, 550, 11, green);
+    drawBoardIcon(d, BoardIcon::Market, 1120, 540, white);
+    d.setFont(&fonts::lgfxJapanGothic_16);
+    d.setTextColor(white, bg);
+    d.drawString("日本語  12,345.67  +1.23%", 56, 580);
+    drawFitted(d, "日本語  12,345.67  +1.23%", 424, 580, 344);
   }
   void drawDiagnostic() {
-    auto& d = M5.Display;
+    auto& d = platform_.display();
     d.fillScreen(bg);
     d.setTextDatum(lgfx::textdatum_t::top_left);
     d.setTextColor(white, bg);
     d.setFont(&fonts::lgfxJapanGothic_32);
-    d.drawString("端末情報", 32, 30);
+    smoothfont::drawNative(d, "端末情報", 32, 30);
     d.setFont(&fonts::lgfxJapanGothic_24);
     d.setTextColor(muted, bg);
-    d.drawString("Miruba Terminal", 232, 36);
+    smoothfont::drawNative(d, "Miruba Terminal", 232, 36);
     d.fillRoundRect(32, 96, 1216, 250, 16, panel);
     drawDiagnosticUptime();
     d.setFont(&fonts::lgfxJapanGothic_24);
@@ -2077,17 +2187,25 @@ class App {
     snprintf(line, sizeof(line), "選択中  %s", name(selection_.current()));
     drawFitted(line, 56, 240, 1150);
     d.setFont(&fonts::lgfxJapanGothic_20);
+    snprintf(line, sizeof(line), "描画 %lu ms  最大 %lu ms  チャート キャッシュ %lu/%lu",
+             static_cast<unsigned long>(redrawTiming_.last / 1000),
+             static_cast<unsigned long>(redrawTiming_.maximum / 1000),
+             static_cast<unsigned long>(chartHits_), static_cast<unsigned long>(chartHits_ + chartMisses_));
+    drawFitted(line, 56, 287, 1150);
+    d.setFont(&fonts::lgfxJapanGothic_20);
     d.setTextColor(muted, bg);
     drawFitted("地点名 HeartRails Geo API", 56, 375, 1150);
     drawFitted("出典：「位置参照情報ダウンロードサービス」（国土交通省）を加工して作成", 56, 410, 1150);
     drawFitted(clearPending_ ? "USB設定を5秒長押しして設定を消去" : "パスワードと端末トークンは画面・ログに表示しません。", 56, 460, 1150);
-    drawBoardButton(tab5::diagnostic, "戻る", BoardIcon::Back, control, white);
-    drawBoardButton(tab5::refresh, clearPending_ ? "長押し" : "USB設定", clearPending_ ? BoardIcon::Erase : BoardIcon::Info, control, white);
+    drawQualitySamples(d);
+    drawBoardButton(screen_.footer(tab5::diagnostic), "戻る", BoardIcon::Back, control, white);
+    drawBoardButton(screen_.footer(tab5::refresh), clearPending_ ? "長押し" : "USB設定", clearPending_ ? BoardIcon::Erase : BoardIcon::Info, control, white);
     if (configured_ && networkTask_ && !clearPending_) {
-      drawBoardButton(WifiSettings::Entry, "Wi-Fi設定", BoardIcon::Wifi, control, white);
+      drawBoardButton(screen_.footer(WifiSettings::Entry), "Wi-Fi設定", BoardIcon::Wifi, control, white);
     }
   }
   void redraw() {
+    RenderTimer timer{redrawTiming_};
     drawnLoading_ = loadingMarker();
     DrawLayout layout = wifiSettings_.page != WifiSettings::Page::Closed ? DrawLayout::Wifi :
                         !configured_ ? DrawLayout::Setup : diagnostic_ ? DrawLayout::Diagnostic :
@@ -2096,11 +2214,11 @@ class App {
                         favoritePage_ == FavoritePage::Detail ? DrawLayout::FavoriteDetail :
                         favoritePage_ != FavoritePage::Closed ? DrawLayout::FavoriteModal : DrawLayout::Board;
     if (layout != lastDrawLayout_) {
-      M5.Display.fillRect(0, 80, M5.Display.width(), M5.Display.height() - 80, bg);
+      platform_.display().fillRect(0, 80, platform_.display().width(), platform_.display().height() - 80, bg);
       lastDrawLayout_ = layout;
     }
     if (wifiSettings_.page != WifiSettings::Page::Closed) {
-      wifiSettings_.draw();
+      wifiSettings_.draw(platform_.display());
       return;
     }
     if (!configured_) {
@@ -2175,7 +2293,7 @@ class App {
     dimmed_ = dim_ && nightHours && !wakeUntil_;
     const int target = dimmed_ ? std::min(brightness_, 24) : brightness_;
     if (target != appliedBrightness_) {
-      M5.Display.setBrightness(target);
+      platform_.setBrightness(target);
       appliedBrightness_ = target;
     }
   }
@@ -2192,7 +2310,7 @@ class App {
     inputLength_ = 0;
     inputOverflow_ = false;
   }
-  void serialReply(const char* code) { Serial.printf("TAB5 ERR %s\n", code); }
+  void serialReply(const char* code) { platform_.serial().printf("TAB5 ERR %s\n", code); }
   bool acceptSet(uint32_t now) {
     if (inputOverflow_ || (configured_ && !usbWindow_) || !nonce_[0] || now - nonceAt_ > 60000 ||
         wifiWork_ != WifiWork::Idle)
@@ -2232,7 +2350,7 @@ class App {
       volatile char* wipeEncoded = encodedPayload_;
       for (size_t i = 0; i < sizeof(encodedPayload_); ++i)
         wipeEncoded[i] = 0;
-      Serial.println("TAB5 ERR FORMAT");
+      platform_.serial().println("TAB5 ERR FORMAT");
       return true;
     }
     DeviceConfig candidate;
@@ -2257,7 +2375,7 @@ class App {
     clearPending_ = false;
     wifiSettings_.clearPassword();
     wifiSettings_.page = WifiSettings::Page::Closed;
-    Serial.println("TAB5 OK 1");
+    platform_.serial().println("TAB5 OK 1");
     strcpy(status_, "CONFIGURED");
     diagnostic_ = false;
     redraw();
@@ -2274,7 +2392,7 @@ class App {
   }
   void finishClear() {
     if (!configStore_.clear()) {
-      Serial.println("TAB5 ERR STORAGE");
+      platform_.serial().println("TAB5 ERR STORAGE");
       clearPending_ = false;
       clearHolding_ = false;
       return;
@@ -2284,7 +2402,7 @@ class App {
     clearHolding_ = false;
     usbWindow_ = false;
     nonce_[0] = 0;
-    Serial.println("TAB5 OK 1");
+    platform_.serial().println("TAB5 OK 1");
     strcpy(status_, "CONFIG REQUIRED");
     setupHelp_ = false;
     if (networkTask_)
@@ -2295,15 +2413,15 @@ class App {
     if ((!configured_ || usbWindow_) && (!lastReady_ || now - lastReady_ >= 1000)) {
       if (!nonce_[0] || now - nonceAt_ > 60000)
         makeNonce(now);
-      Serial.printf("TAB5 READY 1 %s\n", nonce_);
+      platform_.serial().printf("TAB5 READY 1 %s\n", nonce_);
       lastReady_ = now;
     }
     if (inputLength_ && now - lastSerialByte_ > 5000) {
       clearInput();
       serialReply("TIMEOUT");
     }
-    for (int i = 0; i < 256 && Serial.available(); ++i) {
-      int c = Serial.read();
+    for (int i = 0; i < 256 && platform_.serial().available(); ++i) {
+      int c = platform_.serial().read();
       if (c < 0)
         break;
       lastSerialByte_ = now;
@@ -2312,7 +2430,7 @@ class App {
       if (c == '\n') {
         inputLine_[inputLength_] = 0;
         if (!inputOverflow_ && std::strcmp(inputLine_, "NETWORK_STATUS") == 0) {
-          Serial.printf("TAB5 NETWORK uptime_s=%lu reset=%u network_restart=%u reconnects=%u wifi=%s api=\"%s\" focus=%s fw=%s loop_stack_min=%lu internal_free=%lu internal_largest=%lu\n",
+          platform_.serial().printf("TAB5 NETWORK uptime_s=%lu reset=%u network_restart=%u reconnects=%u wifi=%s api=\"%s\" focus=%s fw=%s loop_stack_min=%lu internal_free=%lu internal_largest=%lu\n",
                         static_cast<unsigned long>(now / 1000u), unsigned(esp_reset_reason()),
                         unsigned(restartedForNetwork_), networkReconnects_.load(),
                         WiFi.status() == WL_CONNECTED ? "connected" : "offline", status_,
@@ -2320,6 +2438,28 @@ class App {
                         static_cast<unsigned long>(uxTaskGetStackHighWaterMark(nullptr)),
                         static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
                         static_cast<unsigned long>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+          clearInput();
+          continue;
+        }
+        if (!inputOverflow_ && std::strcmp(inputLine_, "RENDER_STATUS") == 0) {
+          platform_.serial().printf("TAB5 RENDER redraw_count=%lu redraw_last_us=%lu redraw_max_us=%lu redraw_total_us=%llu "
+                "clock_count=%lu clock_total_us=%llu chart_count=%lu chart_total_us=%llu chart_hits=%lu chart_misses=%lu "
+                "chart_bytes=%lu glyph_hits=%lu glyph_misses=%lu mask_hits=%lu mask_misses=%lu transfer_count=%llu transfer_pixels=%llu transfer_total_us=%llu "
+                "internal_free=%lu internal_min=%lu psram_free=%lu psram_min=%lu\n",
+                static_cast<unsigned long>(redrawTiming_.count), static_cast<unsigned long>(redrawTiming_.last),
+                static_cast<unsigned long>(redrawTiming_.maximum), static_cast<unsigned long long>(redrawTiming_.total),
+                static_cast<unsigned long>(clockTiming_.count), static_cast<unsigned long long>(clockTiming_.total),
+                static_cast<unsigned long>(chartTiming_.count), static_cast<unsigned long long>(chartTiming_.total),
+                static_cast<unsigned long>(chartHits_), static_cast<unsigned long>(chartMisses_),
+                static_cast<unsigned long>(chartLayer_.getBuffer() ? chartLayer_.width() * chartLayer_.height() * 2 : 0),
+                static_cast<unsigned long>(smoothfont::glyphCache.hits()), static_cast<unsigned long>(smoothfont::glyphCache.misses()),
+                static_cast<unsigned long>(smoothfont::maskCache.hits()), static_cast<unsigned long>(smoothfont::maskCache.misses()),
+                static_cast<unsigned long long>(platform_.renderTransferCount()), static_cast<unsigned long long>(platform_.renderTransferPixels()),
+                static_cast<unsigned long long>(platform_.renderTransferMicros()),
+                static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                static_cast<unsigned long>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                static_cast<unsigned long>(heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM)));
           clearInput();
           continue;
         }
@@ -2331,7 +2471,7 @@ class App {
             snapshot.status == tab5::TrafficStatus::Disabled ? "disabled" : "unavailable";
           const uint32_t next = trafficIncidentNextFetchAt_;
           const uint32_t expiry = trafficIncidentExpiresAt_;
-          Serial.printf("TAB5 TRAFFIC visible=%u page=%s status=%s loading=%u next_s=%lu display_s=%lu\n",
+          platform_.serial().printf("TAB5 TRAFFIC visible=%u page=%s status=%s loading=%u next_s=%lu display_s=%lu\n",
             unsigned(trafficMode_ && !diagnostic_), trafficPage_ == TrafficPage::Overview ? "overview" : trafficPage_ == TrafficPage::Roads ? "highways" : "incidents", result,
             unsigned(loadingMarker() != LoadingMarker::None),
             static_cast<unsigned long>(next && static_cast<int32_t>(next - now) > 0 ? (next - now) / 1000u : 0),
@@ -2343,24 +2483,21 @@ class App {
           unsigned supported = 0;
           for (unsigned index = 0; index < wifiSettings_.count; ++index)
             supported += wifiSettings_.networks[index].supported;
-#if MIRUBA_HAS_KEYBOARD
-          const bool keyboardReady = hasKeyboard_;
-          m5::unit::tab5_keyboard::Mode keyboardMode{};
-          m5::unit::tab5_keyboard::RgbMode rgbMode{};
-          uint8_t queueDepth = 0;
-          const int keyMode = keyboardReady && keyboard_.readMode(keyboardMode) ? int(keyboardMode) : -1;
-          const int ledMode = keyboardReady && keyboard_.readRgbMode(rgbMode) ? int(rgbMode) : -1;
-          const int pendingKeys = keyboardReady && keyboard_.readEventCount(queueDepth) ? int(queueDepth) : -1;
-#else
-          const bool keyboardReady = false;
-          const int keyMode = -1, ledMode = -1, pendingKeys = -1;
-#endif
-          Serial.printf("TAB5 INPUT touch=%u presses=%lu keyboard=%u events=%lu page=%u ssids=%u supported=%u "
+          const auto keyboard = platform_.keyboardStatus();
+          const bool keyboardReady = keyboard.ready;
+          const int keyMode = keyboard.mode, ledMode = keyboard.ledMode, pendingKeys = keyboard.pending;
+          platform_.serial().printf("TAB5 INPUT touch=%u presses=%lu keyboard=%u events=%lu page=%u ssids=%u supported=%u "
                         "x=%d y=%d rawx=%d rawy=%d keymode=%d ledmode=%d pending=%d\n",
-                        unsigned(M5.Touch.isEnabled()), static_cast<unsigned long>(touchPresses_),
+                        unsigned(platform_.touchEnabled()), static_cast<unsigned long>(touchPresses_),
                         unsigned(keyboardReady), static_cast<unsigned long>(keyboardEvents_),
                         unsigned(wifiSettings_.page), wifiSettings_.count, supported,
                         listTouchX_, listTouchY_, listRawX_, listRawY_, keyMode, ledMode, pendingKeys);
+          clearInput();
+          continue;
+        }
+        if (!inputOverflow_ && std::strcmp(inputLine_, "BATTERY_STATUS") == 0) {
+          const auto power = platform_.battery();
+          platform_.serial().printf("TAB5 BATTERY percent=%d charging=%u\n", power.percent, unsigned(power.charging));
           clearInput();
           continue;
         }
@@ -2529,7 +2666,7 @@ class App {
         (key == 0x4f || key == 0x50)) {
       auto& page = favoritePage_ == FavoritePage::Results ? tickerResultsPage_ : favoriteListPage_;
       const auto& data = favoritePage_ == FavoritePage::Results ? tickerResults_ : favorites_;
-        const uint8_t perPage = favoritePage_ == FavoritePage::Results ? 8 : 6;
+        const uint8_t perPage = screen_.favoriteRows(favoritePage_ == FavoritePage::Results);
         const uint8_t pages = std::max<uint8_t>(1, (data.count + perPage - 1) / perPage);
       if (key == 0x4f && page + 1 < pages) ++page;
       if (key == 0x50 && page > 0) --page;
@@ -2562,7 +2699,8 @@ class App {
         const int count = std::strlen(keys[row]);
         const int left = (1280 - count * 76) / 2;
         const int column = (x - left) / 76;
-        if (x >= left && column >= 0 && column < count) {
+        if (x >= left && column >= 0 && column < count &&
+            (x - left) % 76 < 68 && (y - 246) % 66 < 56) {
           appendFavoriteCharacter(keys[row][column]);
           redraw();
           return;
@@ -2570,10 +2708,10 @@ class App {
       }
       if (tab5::Rect{940,158,286,64}.has(x,y))
         searchFavoriteTickers();
-      else if (tab5::Rect{940,560,132,56}.has(x,y)) {
+      else if (screen_.bottomAligned({940,560,132,56}).has(x,y)) {
         favoriteQuery_[0] = 0;
         redraw();
-      } else if (tab5::Rect{1080,560,146,56}.has(x,y)) {
+      } else if (screen_.bottomAligned({1080,560,146,56}).has(x,y)) {
         favoritePage_ = FavoritePage::List;
         redraw();
       } else if (tab5::Rect{400,510,480,40}.has(x,y)) {
@@ -2587,7 +2725,7 @@ class App {
       return;
     }
     if (favoritePage_ == FavoritePage::Detail) {
-      const auto target = tab5::hit(x,y);
+      const auto target = tab5::hit(x,y, screen_);
       if (favoriteDetailFromBoard_ && target.hit == tab5::Hit::Row) {
         const auto rows = tab5::visibleRows(selection_.current(), board_.extraUS);
         const int marketPages = std::max(1, rows.pageCount());
@@ -2664,34 +2802,35 @@ class App {
       redraw();
       return;
     }
-    if (tab5::Rect{40,560,208,64}.has(x,y)) {
+    if (screen_.bottomAligned({40,560,208,64}).has(x,y)) {
       favoritePage_ = FavoritePage::Search;
       favoriteQuery_[0] = 0;
       redraw();
-    } else if (tab5::Rect{1040,560,216,64}.has(x,y)) {
+    } else if (screen_.bottomAligned({1040,560,216,64}).has(x,y)) {
       favoritePage_ = FavoritePage::Closed;
       redraw();
     } else if ((favoritePage_ == FavoritePage::Results || favoritePage_ == FavoritePage::List) &&
-               (tab5::Rect{264,560,108,64}.has(x,y) || tab5::Rect{384,560,108,64}.has(x,y))) {
+               (screen_.bottomAligned({264,560,108,64}).has(x,y) || screen_.bottomAligned({384,560,108,64}).has(x,y))) {
       auto& page = favoritePage_ == FavoritePage::Results ? tickerResultsPage_ : favoriteListPage_;
       const auto& data = favoritePage_ == FavoritePage::Results ? tickerResults_ : favorites_;
-      const uint8_t perPage = favoritePage_ == FavoritePage::Results ? 8 : 6;
+      const uint8_t perPage = screen_.favoriteRows(favoritePage_ == FavoritePage::Results);
       const uint8_t pages = std::max<uint8_t>(1, (data.count + perPage - 1) / perPage);
       if (pages > 1) {
         if (x < 372 && page > 0) --page;
         if (x >= 384 && page + 1 < pages) ++page;
       }
       redraw();
-    } else if (y >= 150 && y < 534) {
+    } else if (y >= 150 && y < 534 + screen_.height - 720) {
       const int rowHeight = favoritePage_ == FavoritePage::Results ? 48 : 64;
-      const int perPage = favoritePage_ == FavoritePage::Results ? 8 : 6;
+      const int perPage = screen_.favoriteRows(favoritePage_ == FavoritePage::Results);
       const int row = (y - 150) / rowHeight;
       const auto& items = favoritePage_ == FavoritePage::Results ? tickerResults_ : favorites_;
       const int index = int(favoritePage_ == FavoritePage::Results ? tickerResultsPage_ : favoriteListPage_) * perPage + row;
-      if (row >= 0 && row < perPage && index < items.count) {
+      if (row >= 0 && row < perPage && index < items.count &&
+          screen_.favoriteRow(row, favoritePage_ == FavoritePage::Results).has(x, y)) {
         const auto& item = items.items[index];
         if (favoritePage_ == FavoritePage::Results) {
-          if (tab5::Rect{1060,static_cast<int16_t>(150 + row * rowHeight),150,42}.has(x,y)) {
+          if (tab5::Rect{1060,static_cast<int16_t>(151 + row * rowHeight),150,40}.has(x,y)) {
             requestFavoriteWork(FavoriteWork::Add, item.ticker);
           }
         } else {
@@ -3469,30 +3608,30 @@ class App {
       return;
     }
     if (!configured_) {
-      if (setupButton_.has(x, y)) {
+      if (screen_.bottomAligned(setupButton_).has(x, y)) {
         setupHelp_ = !setupHelp_;
         redraw();
-      } else if (networkTask_ && WifiSettings::Entry.has(x, y)) {
+      } else if (networkTask_ && screen_.footer(WifiSettings::Entry).has(x, y)) {
         openWifiSettings();
         redraw();
       }
       return;
     }
     if (diagnostic_) {
-      if (tab5::diagnostic.has(x, y)) {
+      if (screen_.footer(tab5::diagnostic).has(x, y)) {
         diagnostic_ = false;
         trafficVisibleRequested_ = trafficMode_;
         weatherVisibleRequested_ = weatherMode_;
         if (trafficMode_ && !trafficData().common.valid)
           requestVisibleTraffic();
         redraw();
-      } else if (tab5::refresh.has(x, y)) {
+      } else if (screen_.footer(tab5::refresh).has(x, y)) {
         usbWindow_ = true;
         usbUntil_ = now + 60000;
         nonce_[0] = 0;
         lastReady_ = 0;
         drawDiagnostic();
-      } else if (configured_ && networkTask_ && !clearPending_ && WifiSettings::Entry.has(x, y)) {
+      } else if (configured_ && networkTask_ && !clearPending_ && screen_.footer(WifiSettings::Entry).has(x, y)) {
         openWifiSettings();
         redraw();
       }
@@ -3547,7 +3686,7 @@ class App {
       redraw();
       return;
     }
-    if (tab5::diagnostic.has(x, y) && (trafficMode_ || weatherMode_)) {
+    if (screen_.footer(tab5::diagnostic).has(x, y) && (trafficMode_ || weatherMode_)) {
       diagnostic_ = true;
       trafficVisibleRequested_ = false;
       weatherVisibleRequested_ = false;
@@ -3566,9 +3705,9 @@ class App {
         }
         return;
       }
-      if (trafficPage_ != TrafficPage::Overview && trafficBack.has(x, y)) {
+      if (trafficPage_ != TrafficPage::Overview && screen_.footer(trafficBack).has(x, y)) {
         if (trafficPage_ == TrafficPage::Incidents && trafficRoadIndex_ >= 0)
-          showTrafficPage(TrafficPage::Roads, trafficRoadIndex_ / trafficRoadPageSize);
+          showTrafficPage(TrafficPage::Roads, trafficRoadIndex_ / screen_.trafficRoadRows());
         else
           showTrafficPage(TrafficPage::Overview);
         redraw();
@@ -3576,12 +3715,12 @@ class App {
       }
       if (!trafficDataReady()) return;
       if (trafficPage_ != TrafficPage::Overview) {
-        if (trafficPrevious.has(x, y) && trafficListPage_ > 0) {
+        if (screen_.footer(trafficPrevious).has(x, y) && trafficListPage_ > 0) {
           --trafficListPage_;
           redraw();
           return;
         }
-        if (trafficNext.has(x, y) && trafficListPage_ + 1 < trafficPageCount()) {
+        if (screen_.footer(trafficNext).has(x, y) && trafficListPage_ + 1 < trafficPageCount()) {
           ++trafficListPage_;
           redraw();
           return;
@@ -3607,8 +3746,8 @@ class App {
           }
         }
       } else if (trafficPage_ == TrafficPage::Roads) {
-        for (int row = 0; row < trafficRoadPageSize; ++row) {
-          const int index = trafficListPage_ * trafficRoadPageSize + row;
+        for (int row = 0; row < screen_.trafficRoadRows(); ++row) {
+          const int index = trafficListPage_ * screen_.trafficRoadRows() + row;
           if (index < trafficData().roadCount && trafficRoadRow(row).has(x, y)) {
             showTrafficPage(TrafficPage::Incidents);
             trafficRoadIndex_ = index;
@@ -3620,7 +3759,14 @@ class App {
       }
       return;
     }
-    if(weatherMode_ && weatherOverview_ && y>=88 && y<624) { weatherOverview_=false; weatherPage_=x<640?WeatherPage::Current:WeatherPage::Hourly; redraw(); return; }
+    if (weatherMode_ && weatherOverview_) {
+      if (screen_.weatherOverviewCard(false).has(x, y) || screen_.weatherOverviewCard(true).has(x, y)) {
+        weatherOverview_ = false;
+        weatherPage_ = screen_.weatherOverviewCard(false).has(x, y) ? WeatherPage::Current : WeatherPage::Hourly;
+        redraw();
+        return;
+      }
+    }
     if (weatherMode_ && y >= 104 && y < 158) {
       weatherOverview_=false;
       if (x >= 40 && x < 264) weatherPage_ = WeatherPage::Current;
@@ -3636,7 +3782,7 @@ class App {
       redraw();
       return;
     }
-    if (weatherMode_ && tab5::refresh.has(x, y)) {
+    if (weatherMode_ && screen_.footer(tab5::refresh).has(x, y)) {
       weatherFailed_ = false;
       requestWeatherWork();
       redraw();
@@ -3646,9 +3792,9 @@ class App {
       if (tab5::Rect{1016, 204, 190, 46}.has(x, y)) {
         jmaOverviewLoaded_ = false;
         requestJmaWork(FavoriteWork::JmaOverview);
-      } else if (tab5::Rect{72, 540, 190, 48}.has(x, y) && jmaOverviewPage_ > 0) {
+      } else if (screen_.bottomAligned({72, 540, 190, 48}).has(x, y) && jmaOverviewPage_ > 0) {
         --jmaOverviewPage_;
-      } else if (tab5::Rect{1016, 540, 190, 48}.has(x, y)) {
+      } else if (screen_.bottomAligned({1016, 540, 190, 48}).has(x, y)) {
         ++jmaOverviewPage_;
       } else return;
       redraw();
@@ -3657,13 +3803,13 @@ class App {
     if (weatherMode_ && weatherPage_ == WeatherPage::JmaChart) {
       if (tab5::Rect{956, 176, 250, 52}.has(x, y)) {
         requestJmaWork(FavoriteWork::JmaChart);
-      } else if (tab5::Rect{54, 176, 270, 52}.has(x, y) || (y >= 228 && y < 616 && x >= 40 && x < 1238)) {
+      } else if (tab5::Rect{54, 176, 270, 52}.has(x, y) || (y >= 228 && y < screen_.height - 104 && x >= 40 && x < 1238)) {
         jmaChartZoomed_ = true;
       } else return;
       redraw();
       return;
     }
-    auto target = tab5::hit(x, y);
+    auto target = tab5::hit(x, y, screen_);
     if (target.hit == tab5::Hit::None)
       return;
     if (weatherMode_) {
@@ -3751,22 +3897,6 @@ class App {
     }
     redraw();
   }
-#if MIRUBA_HAS_KEYBOARD
-  bool beginKeyboard() {
-    auto cfg = keyboard_.config();
-    cfg.mode = m5::unit::tab5_keyboard::Mode::HID;
-    cfg.start_periodic = true;
-    cfg.irq_pin = -1;
-    cfg.interval_ms = 20;
-    keyboard_.config(cfg);
-    Wire.end();
-    if (!Wire.begin(0, 1, keyboard_.component_config().clock))
-      return false;
-    if (!units_.add(keyboard_, Wire) || !units_.begin())
-      return false;
-    keyboard_.writeRgbMode(m5::unit::tab5_keyboard::RgbMode::Bind);
-    return true;
-  }
   void keyboardAction(uint8_t key, uint32_t now) {
     tab5::Symbol symbol;
     bool selected = true;
@@ -3838,32 +3968,34 @@ class App {
     if (selected)
       redraw();
   }
-#endif
  public:
   void begin() {
     restartedForNetwork_ = esp_reset_reason() == ESP_RST_SW && networkRestartMarker == networkRestartSignature;
     networkRestartMarker = 0;
-    auto cfg = M5.config();
-    M5.begin(cfg);
-    M5.setTouchButtonHeightByRatio(100);
-    Serial.begin(115200);
-    auto& d = M5.Display;
-    if (d.height() > d.width())
-      d.setRotation(3);
-    d.setBrightness(brightness_);
+    platformReady_ = platform_.begin();
+    if (!platformReady_) {
+      platform_.serial().println("MIRUBA: display initialization failed");
+      return;
+    }
+    auto& d = platform_.display();
+    screen_ = {static_cast<int16_t>(d.width()), static_cast<int16_t>(d.height())};
+    platform_.setBrightness(brightness_);
     drawSplash(d, restartedForNetwork_);
+    platform_.update();
     constexpr uint32_t splashDurationMs = 1000;
     const uint32_t splashStarted = millis();
+    clockLayer_.setPsram(true);
     clockLayer_.setColorDepth(16);
     clockLayer_.createSprite(222, 46);
-    WiFi.setPins(GPIO_NUM_12, GPIO_NUM_13, GPIO_NUM_11, GPIO_NUM_10, GPIO_NUM_9, GPIO_NUM_8,
-                 GPIO_NUM_15);
+    chartLayer_.setPsram(true);
+    chartLayer_.setColorDepth(16);
+    chartLayer_.createSprite(640, 144 + screen_.height - 720);
+    platform_.beginWireless();
     sntp_set_time_sync_notification_cb(onTimeSynchronized);
-#if MIRUBA_HAS_KEYBOARD
-    hasKeyboard_ = beginKeyboard();
-#endif
+    const bool keyboardReady = platform_.beginKeyboard();
+    wifiSettings_.setScreen(screen_, keyboardReady);
     loadConfig();
-    d.setBrightness(brightness_);
+    platform_.setBrightness(brightness_);
     appliedBrightness_ = brightness_;
     configMutex_ = xSemaphoreCreateMutex();
     networkQueue_ = xQueueCreate(1, sizeof(NetworkMessage*));
@@ -3883,6 +4015,7 @@ class App {
     redraw();
   }
   void tick(uint32_t now) {
+    if (!platformReady_) return;
     auto operationStarted = watchedNetworkOperation_.load();
     if (tab5::NetworkRecovery::operationStalled(operationStarted, now) &&
         watchedNetworkOperation_.compare_exchange_strong(operationStarted, 0))
@@ -3901,10 +4034,10 @@ class App {
         favoriteFetchInFlight_.load() == FavoriteWork::None) {
       requestTraffic();
     }
-    M5.update();
+    platform_.update();
     updateBrightness(now);
     serviceWifiSettings();
-    auto detail = M5.Touch.getDetail();
+    const auto detail = platform_.touch();
     serviceUSB(now);
     if (usbWindow_ && static_cast<int32_t>(now - usbUntil_) >= 0) {
       usbWindow_ = false;
@@ -3912,28 +4045,28 @@ class App {
       clearPending_ = false;
       clearHolding_ = false;
     }
-#if MIRUBA_HAS_KEYBOARD
-    if (hasKeyboard_) {
-      units_.update();
-      for (int i = 0; i < 16 && !keyboard_.empty(); ++i) {
-        const auto event = keyboard_.oldest();
-        keyboard_.discard();
-        if (event.type == m5::unit::tab5_keyboard::EventType::Hid && event.hid.keycode) {
-          ++keyboardEvents_;
-          if (wifiSettings_.page != WifiSettings::Page::Closed) {
-            handleWifiInput(wifiSettings_.keyEvent(event.hid.keycode, event.modifier));
-          } else if (configured_) {
-            if (favoritePage_ != FavoritePage::Closed)
-              favoriteKeyboardAction(event.hid.keycode, event.modifier);
-            else
-              keyboardAction(event.hid.keycode, now);
-          }
-        }
+    KeyEvent event;
+    for (int i = 0; i < 16 && platform_.nextKey(event); ++i) {
+      if (!event.key) continue;
+      ++keyboardEvents_;
+      if (wifiSettings_.page != WifiSettings::Page::Closed) {
+        handleWifiInput(wifiSettings_.keyEvent(event.key, event.modifier));
+      } else if (configured_) {
+        if (favoritePage_ != FavoritePage::Closed)
+          favoriteKeyboardAction(event.key, event.modifier);
+        else
+          keyboardAction(event.key, now);
       }
     }
-#endif
-    if (detail.isPressed() && !swallowTouch_) {
-      if (M5.Touch.getCount() != 1 && wifiSettings_.page == WifiSettings::Page::Closed) {
+    const bool onScreen = detail.x >= 0 && detail.x < screen_.width && detail.y >= 0 && detail.y < screen_.height;
+    if (detail.pressed && !onScreen) {
+      swallowTouch_ = true;
+      touchWasDown_ = false;
+      clearHolding_ = false;
+      touchTarget_ = {tab5::Hit::None, -1};
+    }
+    if (detail.pressed && !swallowTouch_) {
+      if (detail.count != 1 && wifiSettings_.page == WifiSettings::Page::Closed) {
         touchWasDown_ = false;
         clearHolding_ = false;
         touchTarget_ = {tab5::Hit::None, -1};
@@ -3944,42 +4077,47 @@ class App {
       } else if (!touchWasDown_) {
         ++touchPresses_;
         if (wifiSettings_.page == WifiSettings::Page::List) {
-          const auto raw = M5.Touch.getTouchPointRaw();
           listTouchX_ = detail.x;
           listTouchY_ = detail.y;
-          listRawX_ = raw.x;
-          listRawY_ = raw.y;
+          listRawX_ = detail.rawX;
+          listRawY_ = detail.rawY;
         }
         touchX_ = detail.x;
         touchY_ = detail.y;
         lastTouch_ = now;
-        touchTarget_ = tab5::hit(touchX_, touchY_);
+        touchTarget_ = tab5::hit(touchX_, touchY_, screen_);
         touchWifiPage_ = wifiSettings_.page;
+        touchLayout_ = lastDrawLayout_;
+        touchFavoritePage_ = favoritePage_;
+        touchWeatherPage_ = weatherPage_;
+        touchTrafficPage_ = trafficPage_;
         touchMain_ = selection_.current();
         touchPage_ = page_;
         touchExtra_ = board_.extraUS;
         touchWasDown_ = true;
         clearHolding_ =
-            clearPending_ && diagnostic_ && tab5::refresh.has(touchX_, touchY_);
+            clearPending_ && diagnostic_ && screen_.footer(tab5::refresh).has(touchX_, touchY_);
         if (clearHolding_)
           clearHoldStarted_ = now;
         if (touchWifiPage_ != WifiSettings::Page::Closed)
           handleTap(touchX_, touchY_, now);
       }
-    } else if (!detail.isPressed() && swallowTouch_) {
+    } else if (!detail.pressed && swallowTouch_) {
       swallowTouch_ = false;
     } else if (touchWasDown_) {
       touchWasDown_ = false;
-      const auto endTarget = tab5::hit(detail.x, detail.y);
+      const auto endTarget = tab5::hit(detail.x, detail.y, screen_);
       const bool samePosition = std::abs(detail.x - touchX_) <= 18 && std::abs(detail.y - touchY_) <= 18;
-      const bool sameTarget = endTarget.hit == touchTarget_.hit &&
+      const bool sameTarget = onScreen && touchLayout_ == lastDrawLayout_ &&
+                              touchFavoritePage_ == favoritePage_ && touchWeatherPage_ == weatherPage_ &&
+                              touchTrafficPage_ == trafficPage_ && endTarget.hit == touchTarget_.hit &&
                               endTarget.index == touchTarget_.index && samePosition;
       if (clearHolding_) {
         if (clearPending_ && diagnostic_ && sameTarget &&
-            tab5::refresh.has(detail.x, detail.y) && now - clearHoldStarted_ >= 5000)
+            screen_.footer(tab5::refresh).has(detail.x, detail.y) && now - clearHoldStarted_ >= 5000)
           finishClear();
         clearHolding_ = false;
-      } else if (detail.wasReleased() && now - lastTouch_ <= 700 &&
+      } else if (detail.released && now - lastTouch_ <= 700 &&
                  touchWifiPage_ == WifiSettings::Page::Closed && wifiSettings_.page == touchWifiPage_) {
         if (sameTarget && touchMain_ == selection_.current() && touchPage_ == page_ &&
             touchExtra_ == board_.extraUS) {
@@ -4146,7 +4284,8 @@ class App {
                 message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::Add) ||
                 message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::Remove)) {
               favoritePage_ = FavoritePage::List;
-              const uint8_t pages = std::max<uint8_t>(1, (favorites_.count + 5) / 6);
+              const int perPage = screen_.favoriteRows(false);
+              const uint8_t pages = std::max<uint8_t>(1, (favorites_.count + perPage - 1) / perPage);
               if (favoriteListPage_ >= pages) favoriteListPage_ = pages - 1;
               if (message->favoriteResultType == static_cast<uint8_t>(FavoriteWork::Remove)) {
                 favoriteViewing_ = false;

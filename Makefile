@@ -1,8 +1,9 @@
 PYTHON ?= python3
 GO ?= go
 NPM ?= npm
+D1001_REV ?= v1
 
-.PHONY: check-kit server test integration legacy-compare setup-fw test-config prepare-fw probe probe-a164 fw fw-a164 verify release
+.PHONY: check-kit server test integration legacy-compare setup-fw setup-fw-d1001 test-config prepare-fw probe probe-a164 probe-d1001 fw fw-a164 fw-tab5 fw-tab5-a164 fw-d1001 fw-all verify verify-all release
 
 check-kit:
 	$(PYTHON) tools/check.py
@@ -24,6 +25,8 @@ legacy-compare:
 
 setup-fw:
 	$(PYTHON) tools/arduino.py setup --locked --keyboard
+setup-fw-d1001:
+	D1001_REV=$(D1001_REV) $(PYTHON) tools/d1001.py --setup
 
 test-config:
 	mkdir -p build
@@ -40,13 +43,27 @@ probe:
 probe-a164:
 	$(PYTHON) tools/arduino.py build --locked --keyboard
 
+probe-d1001: setup-fw-d1001
+	D1001_REV=$(D1001_REV) $(PYTHON) tools/d1001.py --probe
+
 fw: prepare-fw
 	$(PYTHON) tools/arduino.py build --locked --sketch firmware/MirubaTab5
 
 fw-a164: prepare-fw
 	$(PYTHON) tools/arduino.py build --locked --sketch firmware/MirubaTab5 --keyboard
 
+fw-tab5: fw
+
+fw-tab5-a164: fw-a164
+
+fw-d1001: setup-fw-d1001
+	D1001_REV=$(D1001_REV) $(PYTHON) tools/d1001.py --product
+
+fw-all: fw fw-a164 fw-d1001
+
 verify: server test integration test-config probe probe-a164 fw fw-a164
+
+verify-all: verify probe-d1001 fw-d1001
 
 release: verify
 	$(PYTHON) tools/release.py

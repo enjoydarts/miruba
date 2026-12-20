@@ -68,6 +68,7 @@ function localTrafficConfig(mode: Mode): Omit<Env, "DB"> {
     MARKET_MODE: mode,
     TRAFFIC_ENABLED: mode === "live" ? process.env.TRAFFIC_ENABLED ?? "false" : "false",
     TRAFFIC_DEVICE_ID: process.env.TRAFFIC_DEVICE_ID,
+    TRAFFIC_DEVICE_IDS: process.env.TRAFFIC_DEVICE_IDS,
     TRAFFIC_LICENSE_CONFIRMED: process.env.TRAFFIC_LICENSE_CONFIRMED ?? "false",
     TOMTOM_API_KEY: process.env.TOMTOM_API_KEY,
     TRAFFIC_ATTRIBUTION: process.env.TRAFFIC_ATTRIBUTION,

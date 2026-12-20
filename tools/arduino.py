@@ -1,5 +1,5 @@
 """Workspace-local Arduino CLI bootstrap, discovery and build. Does not upload."""
-import argparse, json, os, re, subprocess, sys, urllib.request
+import argparse, json, os, re, subprocess, sys, urllib.request, shutil
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 LAB=ROOT/".board"
@@ -26,7 +26,10 @@ def pick_board(data,core):
         raise ValueError("Expected one M5Tab5. Inspect .board/boards.json and supply TAB5_FQBN for the verified board.")
     return hits.pop()
 def cli(*args,read=False):
-    cmd=["arduino-cli","--config-file",str(CFG),*args]
+    executable=os.environ.get("ARDUINO_CLI") or shutil.which("arduino-cli") or str(ROOT/".board/bin/arduino-cli")
+    if not Path(executable).is_file() and not shutil.which(executable):
+        raise FileNotFoundError("arduino-cli not found; install it or set ARDUINO_CLI")
+    cmd=[executable,"--config-file",str(CFG),*args]
     if read:return subprocess.check_output(cmd,text=True)
     subprocess.run(cmd,check=True)
 
@@ -147,7 +150,8 @@ def main():
             if not (LAB/"libraries.json").exists() or not (LAB/"cores.json").exists():
                 raise ValueError("run setup --locked before a locked build")
             verify_locked(lock,fqbn,core,a.keyboard)
-        command=["arduino-cli","--config-file",str(CFG),"compile","--fqbn",fqbn,"--build-path",str(out),"--warnings","all",*options,str(sk)]
+        executable=os.environ.get("ARDUINO_CLI") or shutil.which("arduino-cli") or str(ROOT/".board/bin/arduino-cli")
+        command=[executable,"--config-file",str(CFG),"compile","--fqbn",fqbn,"--build-path",str(out),"--warnings","all",*options,str(sk)]
         result=subprocess.run(command,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
         (out/"build.log").write_text(result.stdout,encoding="utf-8")
         print(result.stdout,end="")

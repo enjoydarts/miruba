@@ -131,6 +131,36 @@ describe("traffic service with synthetic providers", () => {
     expect(trafficConfigStatus({ MARKET_MODE: "live", TRAFFIC_ENABLED: "false" }).valid).toBe(true);
   });
 
+  it("authorizes multiple live devices under the same approved traffic policy without a second provider call", async () => {
+    const multiDevice: Env = { ...live, TRAFFIC_DEVICE_IDS: " d1001, backup " };
+
+    // Zero incident allowance keeps the authorization check synthetic while the
+    // verified route makes the shared live traffic policy valid.
+    const noIncidentAllowance: Env = { ...multiDevice, TRAFFIC_INCIDENT_MONTHLY_LIMIT: "0" };
+    const provider = vi.fn();
+    const d1001 = await getIncidents(noIncidentAllowance, "d1001", nowS, "test", {
+      config, fetchImpl: provider as typeof fetch,
+    });
+    expect(d1001.status).toBe(200);
+    expect(d1001.body).toMatchObject({ status: "disabled" });
+    expect((await getIncidents(noIncidentAllowance, "other", nowS, "test", {
+      config, fetchImpl: provider as typeof fetch,
+    })).status).toBe(403);
+    expect(provider).not.toHaveBeenCalled();
+  });
+
+  it("shares the authorized-area incident interval and monthly allowance across authorized devices", async () => {
+    const multiDevice: Env = { ...live, TRAFFIC_DEVICE_IDS: " d1001, backup " };
+    const provider = vi.fn(async () => httpResponse({ incidents: [] }));
+    const deps = { config, fetchImpl: provider as typeof fetch };
+    expect((await getIncidents(multiDevice, "d1001", nowS, "test", deps)).body)
+      .toMatchObject({ status: "ok" });
+    expect((await getIncidents(multiDevice, "device", nowS, "test", deps)).status).toBe(429);
+    expect((await getIncidents(multiDevice, "other", nowS, "test", deps)).status).toBe(403);
+    expect(provider).toHaveBeenCalledOnce();
+    expect((await trafficBudgetStatus(DB, nowS, 10, 10)).apis.incidents).toMatchObject({ used: 1, monthly: 1 });
+  });
+
   it("replays independent scene fixtures without using a real provider or traffic reservations", async () => {
     const fake = vi.fn();
     const deps = { fetchImpl: fake as typeof fetch };

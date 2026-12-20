@@ -8,9 +8,12 @@ enum class BoardIcon { None, Auto, Range, Refresh, Compare, Info, Pin, Unpin, Ba
                        Market, Weather, Traffic, Alert, Jam, Accident, Restriction };
 
 // Draw a font-independent 20x20 board icon. Coordinates are the box's top-left.
-inline void drawBoardIcon(M5GFX& d, BoardIcon icon, int x, int y, uint16_t color) {
+inline void drawBoardIcon(lgfx::LGFXBase& d, BoardIcon icon, int x, int y, uint16_t color) {
   const auto line = [&](int x1, int y1, int x2, int y2) {
-    d.drawLine(x + x1, y + y1, x + x2, y + y2, color);
+    if (x1 == x2 || y1 == y2)
+      d.drawLine(x + x1, y + y1, x + x2, y + y2, color);
+    else
+      d.drawSmoothLine(x + x1, y + y1, x + x2, y + y2, color);
   };
   const auto rect = [&](int x1, int y1, int w, int h) {
     d.drawRect(x + x1, y + y1, w, h, color);

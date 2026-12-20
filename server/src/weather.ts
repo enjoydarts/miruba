@@ -33,6 +33,19 @@ interface WeatherMetrics {
 
 interface DetailedWeatherResult extends WeatherResult { metrics: WeatherMetrics }
 
+export function canReadWeather(env: Env, deviceId: string): boolean {
+  return !!deviceId && (deviceId === env.WEATHER_DEVICE_ID ||
+    (env.WEATHER_DEVICE_IDS ?? "").split(",").some(id => id.trim() === deviceId));
+}
+
+// Each authorized device uses the same configured location source and forecast area.
+async function weatherCacheScope(env: Env): Promise<string> {
+  const configuration = JSON.stringify([env.VISTINK_LOCATION_ORIGIN, env.VISTINK_LOCATION_READ_TOKEN,
+    env.JMA_OFFICE_CODE, env.JMA_AREA_CODE]);
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(configuration));
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
 /** Called only after the standard device authentication and request quota check. */
 export async function getWeather(requestUrl: string, env: Env, deviceId: string, fetcher: typeof fetch = fetch): Promise<WeatherResult> {
   const detailed = await getDetailedWeather(requestUrl, env, deviceId, fetcher);
@@ -42,9 +55,10 @@ export async function getWeather(requestUrl: string, env: Env, deviceId: string,
 
 export async function getDetailedWeather(requestUrl: string, env: Env, deviceId: string, fetcher: typeof fetch = fetch): Promise<DetailedWeatherResult> {
   if (env.MARKET_MODE !== "live") return replayDetailedWeather();
-  if (!env.WEATHER_DEVICE_ID || deviceId !== env.WEATHER_DEVICE_ID) return unavailableDetailed();
+  if (!canReadWeather(env, deviceId)) return unavailableDetailed();
+  const scope = await weatherCacheScope(env);
 
-  const cacheKey = new Request(new URL(`/__internal/weather/v4/${encodeURIComponent(deviceId)}`, requestUrl));
+  const cacheKey = new Request(new URL(`/__internal/weather/v5/${scope}`, requestUrl));
   const cache = typeof caches === "undefined" ? undefined : caches.default;
   if (cache) {
     try {
@@ -72,7 +86,7 @@ export async function getDetailedWeather(requestUrl: string, env: Env, deviceId:
   ]);
   const heartRailsLabel = locality ? `${locality.prefecture} ${locality.city}` : null;
   const area = inJapan ? await resolveConfiguredArea(locality?.city ?? location.label, env, fetcher, locality?.prefecture) : null;
-  await cacheWeatherOffice(cache, requestUrl, deviceId, area?.officeCode ?? null);
+  await cacheWeatherOffice(cache, requestUrl, scope, area?.officeCode ?? null);
   const jma = area ? await readJma(area.officeCode, area.forecastAreaCode, fetcher) : null;
   const result: DetailedWeatherResult = {
     version: 1,
@@ -91,16 +105,17 @@ export async function getDetailedWeather(requestUrl: string, env: Env, deviceId:
 /** Returns the JMA forecast-area overview for the already authenticated live weather device. */
 export async function getWeatherJmaOverview(requestUrl: string, env: Env, deviceId: string, fetcher: typeof fetch = fetch) {
   if (env.MARKET_MODE !== "live") return replayJmaOverview();
-  if (!env.WEATHER_DEVICE_ID || deviceId !== env.WEATHER_DEVICE_ID) return null;
+  if (!canReadWeather(env, deviceId)) return null;
+  const scope = await weatherCacheScope(env);
   const cache = typeof caches === "undefined" ? undefined : caches.default;
-  const key = new Request(new URL(`/__internal/weather/jma-overview/v1/${encodeURIComponent(deviceId)}`, requestUrl));
+  const key = new Request(new URL(`/__internal/weather/jma-overview/v2/${scope}`, requestUrl));
   if (cache) {
     try {
       const cached = await cache.match(key);
       if (cached) return await cached.json() as ReturnType<typeof replayJmaOverview>;
     } catch { /* Treat cache failures as misses. */ }
   }
-  const cachedOffice = await readWeatherOffice(cache, requestUrl, deviceId);
+  const cachedOffice = await readWeatherOffice(cache, requestUrl, scope);
   if (cachedOffice) {
     const overview = await getJmaOverview(cachedOffice, fetcher);
     const result = overview ? { version: 1 as const, overview: {
@@ -123,23 +138,23 @@ export async function getWeatherJmaOverview(requestUrl: string, env: Env, device
   const result = overview ? { version: 1 as const, overview: {
     area: overview.area, issued_at: overview.issuedAt, text: overview.text,
   } } : null;
-  await cacheWeatherOffice(cache, requestUrl, deviceId, area.officeCode);
+  await cacheWeatherOffice(cache, requestUrl, scope, area.officeCode);
   return cacheJmaOverview(cache, key, result, result ? weatherTtlSeconds : noDataTtlSeconds);
 }
 
-async function cacheWeatherOffice(cache: Cache | undefined, requestUrl: string, deviceId: string, office: string | null) {
+async function cacheWeatherOffice(cache: Cache | undefined, requestUrl: string, scope: string, office: string | null) {
   if (cache) try {
-    const key = new Request(new URL(`/__internal/weather/office/v1/${encodeURIComponent(deviceId)}`, requestUrl));
+    const key = new Request(new URL(`/__internal/weather/office/v2/${scope}`, requestUrl));
     await cache.put(key, new Response(JSON.stringify({ office }), {
       headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${weatherTtlSeconds}` },
     }));
   } catch { /* Cache is an optimization. */ }
 }
 
-async function readWeatherOffice(cache: Cache | undefined, requestUrl: string, deviceId: string): Promise<string | null> {
+async function readWeatherOffice(cache: Cache | undefined, requestUrl: string, scope: string): Promise<string | null> {
   if (!cache) return null;
   try {
-    const key = new Request(new URL(`/__internal/weather/office/v1/${encodeURIComponent(deviceId)}`, requestUrl));
+    const key = new Request(new URL(`/__internal/weather/office/v2/${scope}`, requestUrl));
     const response = await cache.match(key);
     const value = await response?.json() as unknown;
     return isRecord(value) && typeof value.office === "string" && /^\d{6}$/.test(value.office) ? value.office : null;

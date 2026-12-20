@@ -35,6 +35,7 @@ describe("weather API", () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(now);
     const owner = await device();
     const other = await device();
+    const second = await device();
     const upstream = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, options) => {
       const request = new Request(input, options);
       expect(request.redirect).toBe("manual");
@@ -140,6 +141,16 @@ describe("weather API", () => {
     const cached = await get("/v1/weather", owner.token, env);
     expect(cached.status).toBe(200);
     expect(await cached.json()).toEqual(weather);
+    expect(upstream).toHaveBeenCalledTimes(5);
+
+    const multiDeviceEnv = { ...env, WEATHER_DEVICE_IDS: second.id };
+    const secondResponse = await get("/v1/weather", second.token, multiDeviceEnv);
+    expect(secondResponse.status).toBe(200);
+    expect(await secondResponse.json()).toEqual(weather);
+    // Two authorized devices share the provider results; the second adds zero calls.
+    expect(upstream).toHaveBeenCalledTimes(5);
+    const denied = await get("/v1/weather", other.token, multiDeviceEnv);
+    expect(await denied.json()).toMatchObject({ status: "unavailable", location: null });
     expect(upstream).toHaveBeenCalledTimes(5);
 
     const detailed = await get("/v1/weather/detailed", owner.token, env);

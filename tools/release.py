@@ -80,6 +80,7 @@ def main():
         shutil.copy2(ROOT / "firmware" / "toolchain.lock.json", output)
         shutil.copy2(ROOT / "docs" / "firmware.md", output)
         shutil.copy2(ROOT / "docs" / "dependencies.md", output)
+        shutil.copytree(ROOT / "docs" / "licenses", output / "licenses")
         shutil.copy2(ROOT / "LICENSE", output)
         (output / "COMMIT").write_text(revision + "\n", encoding="utf-8")
         files = sorted(path for path in output.rglob("*") if path.is_file())

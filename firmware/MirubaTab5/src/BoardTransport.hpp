@@ -176,7 +176,11 @@ inline FetchResult fetchApi(const DeviceConfig& config, const char* path, esp_ht
           transfer.invalid) break;
       delay(10);
     } while (true);
-    if (code == ESP_ERR_HTTP_READ_TIMEOUT || code == ESP_ERR_HTTP_WRITE_DATA) {
+    if (code == ESP_ERR_HTTP_WRITE_DATA
+#ifdef ESP_ERR_HTTP_READ_TIMEOUT
+        || code == ESP_ERR_HTTP_READ_TIMEOUT
+#endif
+    ) {
       result.error = FetchError::Timeout;
     }
 

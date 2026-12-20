@@ -1,6 +1,6 @@
 # Miruba
 
-Miruba turns an M5Stack Tab5 into a touch-operated desk display for Japanese and US markets and local weather. The repository contains the Tab5 firmware, a Cloudflare Workers backend, and a credential-free local replay environment.
+Miruba turns an M5Stack Tab5 into a touch-operated desk display for Japanese and US markets and local weather. The repository contains the shared Miruba application, production Tab5 firmware, a D1001 development target, a Cloudflare Workers backend, and a credential-free local replay environment.
 
 ## What it displays
 
@@ -11,9 +11,11 @@ Miruba turns an M5Stack Tab5 into a touch-operated desk display for Japanese and
 
 | Market board | Current weather |
 | --- | --- |
-| ![Miruba market board with synthetic quotes](docs/screenshots/market-board.png) | ![Miruba current weather and hourly preview with sample data](docs/screenshots/weather-current.png) |
+| ![Miruba market board with synthetic quotes](docs/screenshots/market-board.png) | ![Miruba current weather and six-hour forecast with sample data](docs/screenshots/weather-current.png) |
 
-The images show the Japanese firmware interface with synthetic values. Live market observations are delayed quotes or daily closes where available. Update times depend on the selected provider plans and collection schedule.
+The firmware uses high precision color interpolation, RGB565 dithering, antialiased chart geometry, and native size Japanese and numeric glyphs with bounded caches. The diagnostics screen includes a rendering comparison and live performance and memory counters. The current renderer builds for Tab5 standard, Tab5 A164, and reTerminal D1001. See the [rendering guide](docs/firmware.md#rendering-quality-and-diagnostics) and [hardware validation record](docs/multiboard-validation.md).
+
+The images are native 1280 × 720 framebuffer captures from Tab5 using the current firmware renderer and synthetic data. Live market observations are delayed quotes or daily closes where available. Update times depend on the selected provider plans and collection schedule.
 
 ## Get started
 
@@ -27,7 +29,7 @@ One TypeScript Worker handles HTTP and scheduled work. Cron evaluates whether a 
 
 - [Quick start](START_HERE.md)
 - [Operations, local administration, and live Cloudflare setup](docs/operations.md)
-- [Tab5 firmware, setup, and recovery](docs/firmware.md)
+- [Firmware builds, board support, setup, and recovery](docs/firmware.md)
 - [Board protocol and validation](docs/protocol.md) and [OpenAPI contract](contracts/openapi.json)
 - [Development and verification](CONTRIBUTING.md)
 - [Build dependencies](docs/dependencies.md)

@@ -97,10 +97,10 @@ function evaluatePolicy(env: TrafficEnv, config: TrafficConfig): Policy {
       (policy.incidentInterval !== 900 || env.TRAFFIC_INCIDENT_15M_CONFIRMED !== "true"))
     return invalid("15-minute incidents require explicit budget confirmation");
   if (!enabled) return policy;
-  if (!env.TRAFFIC_DEVICE_ID || !env.TOMTOM_API_KEY || env.TRAFFIC_LICENSE_CONFIRMED !== "true" ||
+  if (!authorizedTrafficDeviceIds(env).length || !env.TOMTOM_API_KEY || env.TRAFFIC_LICENSE_CONFIRMED !== "true" ||
       !env.TRAFFIC_ATTRIBUTION?.trim() || new TextEncoder().encode(env.TRAFFIC_ATTRIBUTION).length > 256 ||
       /[\u0000-\u001f\u007f]/.test(env.TRAFFIC_ATTRIBUTION) || !policy.maxAge)
-    return invalid("Traffic needs one device, an API secret, license, approved attribution and positive display lifetime");
+    return invalid("Traffic needs an authorized device ID, an API secret, license, approved attribution and positive display lifetime");
   const verifiedProfiles = config.profiles.filter(profile => profile.routes.length && profile.routes.every(route => route.verified));
   const verifiedRouteCount = config.profiles.flatMap(profile => profile.routes).filter(route => route.verified).length;
   if (verifiedRouteCount > 6)
@@ -131,7 +131,13 @@ function error(status: number, code: string, retryAfter?: number): TrafficResult
 }
 
 function denied(env: Env, deviceId: string): boolean {
-  return env.MARKET_MODE === "live" && !!env.TRAFFIC_DEVICE_ID && env.TRAFFIC_DEVICE_ID !== deviceId;
+  const allowed = authorizedTrafficDeviceIds(env);
+  return env.MARKET_MODE === "live" && allowed.length > 0 && !allowed.includes(deviceId);
+}
+
+function authorizedTrafficDeviceIds(env: Pick<Env, "TRAFFIC_DEVICE_ID" | "TRAFFIC_DEVICE_IDS">): string[] {
+  return [...new Set([env.TRAFFIC_DEVICE_ID, ...(env.TRAFFIC_DEVICE_IDS ?? "").split(",")]
+    .map(id => id?.trim()).filter((id): id is string => !!id))];
 }
 
 function routeEnvelope(profile: TrafficProfile, status: TrafficRouteSnapshot["status"], routes: TrafficRouteItem[],
@@ -203,7 +209,7 @@ export async function getTraffic(env: Env, deviceId: string, nowS: number, profi
     return policy.valid ? { status: 200, body: replayRoutes(profile, env.TRAFFIC_REPLAY, nowS) } : error(503, "not_ready");
   const disabled = () => ({ status: 200, body: routeEnvelope(profile, "disabled",
     profile.routes.map(route => routeItem(route, "disabled")), null) });
-  if (!policy.enabled || !policy.valid || !env.TRAFFIC_DEVICE_ID || !policy.routeLimit) return disabled();
+  if (!policy.enabled || !policy.valid || !policy.routeLimit) return disabled();
   if (profile.id === "nearby") {
     if (!policy.routesReady) return disabled();
     const location = await getTrafficLocation(env, nowS, deps.fetchImpl);

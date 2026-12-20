@@ -1,12 +1,13 @@
 #pragma once
 
-#include <M5Unified.h>
+#include <M5GFX.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 
 #include "BoardIcons.hpp"
+#include "SmoothText.hpp"
 #include "generated/Layout.hpp"
 
 namespace miruba {
@@ -38,6 +39,11 @@ class WifiSettings {
   bool scanning = false;
   const char* notice = nullptr;
   char password[64]{};
+
+  void setScreen(tab5::ScreenLayout screen, bool keyboardReady) {
+    screen_ = screen;
+    keyboardReady_ = keyboardReady;
+  }
 
   void clearPassword() {
     volatile char* bytes = password;
@@ -113,9 +119,8 @@ class WifiSettings {
     return {};
   }
 
-  void draw() const {
+  void draw(lgfx::LGFXBase& display) const {
     if (page == Page::Closed) return;
-    auto& display = M5.Display;
     display.fillScreen(Background);
     display.setTextDatum(lgfx::textdatum_t::top_left);
     display.setTextColor(White, Background);
@@ -128,13 +133,13 @@ class WifiSettings {
       drawPassword(display);
       return;
     }
-    display.drawString("Wi-Fi 接続中", 40, 40);
+    smoothfont::drawNative(display, "Wi-Fi 接続中", 40, 40);
     display.setFont(&fonts::lgfxJapanGothic_20);
     display.setTextColor(Muted, Background);
     char label[80];
     snprintf(label, sizeof(label), "%s への接続を確認しています", networks[selected].ssid);
-    display.drawString(label, 40, 140);
-    if (notice) display.drawString(notice, 40, 205);
+    smoothfont::drawNative(display, label, 40, 140);
+    if (notice) smoothfont::drawNative(display, notice, 40, 205);
   }
 
  private:
@@ -152,7 +157,9 @@ class WifiSettings {
   static constexpr tab5::Rect PasswordBox{32, 132, 1216, 68};
   static constexpr int ListTop = 138;
   static constexpr int ListRowHeight = 76;
-  static constexpr unsigned VisibleNetworks = 6;
+  unsigned visibleNetworks() const { return (screen_.height - 264) / ListRowHeight; }
+  tab5::ScreenLayout screen_ = tab5::tab5Screen;
+  bool keyboardReady_ = false;
   static constexpr int KeyTop = 246;
   static constexpr int KeyHeight = 58;
   static constexpr int KeyGap = 8;
@@ -171,22 +178,22 @@ class WifiSettings {
     return {32, static_cast<int16_t>(ListTop + int(row) * ListRowHeight), 1216, 68};
   }
 
-  static constexpr tab5::Rect key(unsigned row, unsigned column, unsigned columns = 10) {
+  tab5::Rect key(unsigned row, unsigned column, unsigned columns = 10) const {
     const int width = 112;
     const int gap = 8;
     const int total = int(columns) * width + int(columns - 1) * gap;
     const int left = (1280 - total) / 2;
     return {static_cast<int16_t>(left + int(column) * (width + gap)),
-            static_cast<int16_t>(KeyTop + int(row) * (KeyHeight + KeyGap)), width, KeyHeight};
+            static_cast<int16_t>(KeyTop + int(row) * (KeyHeight + KeyGap + (screen_.height - 720) / 5)), width, KeyHeight};
   }
 
-  static constexpr tab5::Rect wideKey(unsigned row, unsigned column, unsigned width) {
+  tab5::Rect wideKey(unsigned row, unsigned column, unsigned width) const {
     return {static_cast<int16_t>(32 + int(column) * 124),
-            static_cast<int16_t>(KeyTop + int(row) * (KeyHeight + KeyGap)),
+            static_cast<int16_t>(KeyTop + int(row) * (KeyHeight + KeyGap + (screen_.height - 720) / 5)),
             static_cast<int16_t>(width), KeyHeight};
   }
 
-  static void drawButton(M5GFX& display, tab5::Rect rect, const char* label,
+  static void drawButton(lgfx::LGFXBase& display, tab5::Rect rect, const char* label,
                          BoardIcon icon = BoardIcon::None) {
     display.drawRoundRect(rect.x, rect.y, rect.w, rect.h, 9, Muted);
     display.setFont(&fonts::lgfxJapanGothic_16);
@@ -194,11 +201,11 @@ class WifiSettings {
     display.setTextDatum(lgfx::textdatum_t::middle_center);
     if (icon != BoardIcon::None)
       drawBoardIcon(display, icon, rect.x + 14, rect.y + rect.h / 2 - 10, White);
-    display.drawString(label, rect.x + rect.w / 2 + (icon == BoardIcon::None ? 0 : 12), rect.y + rect.h / 2);
+    smoothfont::drawNative(display, label, rect.x + rect.w / 2 + (icon == BoardIcon::None ? 0 : 12), rect.y + rect.h / 2);
     display.setTextDatum(lgfx::textdatum_t::top_left);
   }
 
-  static void drawKey(M5GFX& display, tab5::Rect rect, const char* label,
+  static void drawKey(lgfx::LGFXBase& display, tab5::Rect rect, const char* label,
                       bool enabled = true, BoardIcon icon = BoardIcon::None) {
     display.fillRoundRect(rect.x, rect.y, rect.w, rect.h, 8, enabled ? Panel : Background);
     display.drawRoundRect(rect.x, rect.y, rect.w, rect.h, 8, enabled ? Muted : Disabled);
@@ -207,22 +214,22 @@ class WifiSettings {
     display.setTextDatum(lgfx::textdatum_t::middle_center);
     if (icon != BoardIcon::None)
       drawBoardIcon(display, icon, rect.x + 12, rect.y + rect.h / 2 - 10, enabled ? White : Disabled);
-    display.drawString(label, rect.x + rect.w / 2 + (icon == BoardIcon::None ? 0 : 12), rect.y + rect.h / 2);
+    smoothfont::drawNative(display, label, rect.x + rect.w / 2 + (icon == BoardIcon::None ? 0 : 12), rect.y + rect.h / 2);
     display.setTextDatum(lgfx::textdatum_t::top_left);
   }
 
-  void drawList(M5GFX& display) const {
-    display.drawString("Wi-Fi ネットワーク", 32, 30);
+  void drawList(lgfx::LGFXBase& display) const {
+    smoothfont::drawNative(display, "Wi-Fi ネットワーク", 32, 30);
     display.setFont(&fonts::lgfxJapanGothic_16);
     display.setTextColor(Muted, Background);
-    if (scanning) display.drawString("近くのネットワークを検索中", 36, 92);
-    else if (notice) display.drawString(notice, 36, 92);
-    else if (count == 0) display.drawString("見つかったネットワークはありません", 36, 92);
-    else display.drawString("タップで選択 / キーボード: ↑↓ 選択・Enter 決定・R 再検索・Esc 戻る", 36, 92);
+    if (scanning) smoothfont::drawNative(display, "近くのネットワークを検索中", 36, 92);
+    else if (notice) smoothfont::drawNative(display, notice, 36, 92);
+    else if (count == 0) smoothfont::drawNative(display, "見つかったネットワークはありません", 36, 92);
+    else smoothfont::drawNative(display, keyboardReady_ ? "タップで選択 / キーボード: ↑↓ 選択・Enter 決定・R 再検索・Esc 戻る" : "タップで選択", 36, 92);
     const unsigned highlighted = keyboardIndex_ < count && networks[keyboardIndex_].supported
                                      ? keyboardIndex_ : firstSupported(0);
 
-    for (unsigned row = 0; row < VisibleNetworks && firstVisible_ + row < count; ++row) {
+    for (unsigned row = 0; row < visibleNetworks() && firstVisible_ + row < count; ++row) {
       const auto& network = networks[firstVisible_ + row];
       const auto rect = listRow(row);
       const uint16_t color = network.supported ? White : Disabled;
@@ -233,52 +240,52 @@ class WifiSettings {
       display.setTextDatum(lgfx::textdatum_t::top_left);
       display.setFont(&fonts::lgfxJapanGothic_20);
       display.setTextColor(color, Panel);
-      display.drawString(network.ssid, rect.x + 18, rect.y + 8);
+      smoothfont::drawNative(display, network.ssid, rect.x + 18, rect.y + 8);
       char detail[64];
       snprintf(detail, sizeof(detail), "%d dBm   %s", int(network.rssi),
                network.supported ? "タップ/Enterで選択" : "非対応");
       display.setFont(&fonts::lgfxJapanGothic_12);
       display.setTextColor(network.supported ? Muted : Disabled, Panel);
-      display.drawString(detail, rect.x + 18, rect.y + 42);
+      smoothfont::drawNative(display, detail, rect.x + 18, rect.y + 42);
       if (network.saved) {
         display.setTextDatum(lgfx::textdatum_t::top_right);
         display.setTextColor(Green, Panel);
-        display.drawString("保存済み", rect.x + rect.w - 18, rect.y + 22);
+        smoothfont::drawNative(display, "保存済み", rect.x + rect.w - 18, rect.y + 22);
         display.setTextDatum(lgfx::textdatum_t::top_left);
       }
     }
-    drawButton(display, Rescan, scanning ? "検索中" : "再検索", BoardIcon::Refresh);
-    if (firstVisible_ > 0) drawButton(display, Previous, "前へ");
-    if (firstVisible_ + VisibleNetworks < count) drawButton(display, Next, "次へ");
-    drawButton(display, Back, "戻る", BoardIcon::Back);
+    drawButton(display, screen_.footer(Rescan), scanning ? "検索中" : "再検索", BoardIcon::Refresh);
+    if (firstVisible_ > 0) drawButton(display, screen_.footer(Previous), "前へ");
+    if (firstVisible_ + visibleNetworks() < count) drawButton(display, screen_.footer(Next), "次へ");
+    drawButton(display, screen_.footer(Back), "戻る", BoardIcon::Back);
   }
 
-  void drawPassword(M5GFX& display) const {
-    display.drawString("Wi-Fi パスワード", 32, 24);
+  void drawPassword(lgfx::LGFXBase& display) const {
+    smoothfont::drawNative(display, "Wi-Fi パスワード", 32, 24);
     display.setFont(&fonts::lgfxJapanGothic_20);
-    display.drawString(networks[selected].ssid, 32, 82);
+    smoothfont::drawNative(display, networks[selected].ssid, 32, 82);
     display.fillRoundRect(PasswordBox.x, PasswordBox.y, PasswordBox.w, PasswordBox.h, 10, Panel);
     display.setFont(&fonts::lgfxJapanGothic_24);
     display.setTextColor(White, Panel);
     char masked[64]{};
     const size_t visible = std::min(passwordLength_, sizeof(masked) - 1);
     std::memset(masked, '*', visible);
-    display.drawString(masked, PasswordBox.x + 18, PasswordBox.y + 17);
+    smoothfont::drawNative(display, masked, PasswordBox.x + 18, PasswordBox.y + 17);
 
     display.setTextColor(Muted, Background);
     display.setFont(&fonts::lgfxJapanGothic_12);
-    display.drawString(notice ? notice : "ASCII 文字を入力してください", 36, 210);
-    display.drawString("A164: 入力 / Backspace: 削除 / Enter: 接続 / Esc: 戻る", 650, 210);
+    smoothfont::drawNative(display, notice ? notice : "ASCII 文字を入力してください", 36, 210);
+    if (keyboardReady_) smoothfont::drawNative(display, "A164: 入力 / Backspace: 削除 / Enter: 接続 / Esc: 戻る", 650, 210);
     if (symbolLayer_) {
       drawSymbolKeys(display);
     } else {
       drawAlphaKeys(display);
     }
-    drawButton(display, Back, "戻る", BoardIcon::Back);
-    if (networks[selected].saved) drawButton(display, Saved, "保存済みで接続", BoardIcon::Wifi);
+    drawButton(display, screen_.footer(Back), "戻る", BoardIcon::Back);
+    if (networks[selected].saved) drawButton(display, screen_.footer(Saved), "保存済みで接続", BoardIcon::Wifi);
   }
 
-  void drawAlphaKeys(M5GFX& display) const {
+  void drawAlphaKeys(lgfx::LGFXBase& display) const {
     for (unsigned column = 0; column < 10; ++column) {
       char label[2]{static_cast<char>('1' + column), 0};
       if (column == 9) label[0] = '0';
@@ -301,7 +308,7 @@ class WifiSettings {
     drawKey(display, wideKey(4, 8, 240), "完了", passwordLength_ >= 8);
   }
 
-  void drawSymbolKeys(M5GFX& display) const {
+  void drawSymbolKeys(lgfx::LGFXBase& display) const {
     for (unsigned row = 0; row < 3; ++row) {
       for (unsigned column = 0; column < 10; ++column) {
         const char label[2]{Symbols[row][column], 0};
@@ -317,29 +324,29 @@ class WifiSettings {
   }
 
   Input tapList(int x, int y) {
-    if (Back.has(x, y)) return {Action::Back, 0};
-    if (Rescan.has(x, y)) {
+    if (screen_.footer(Back).has(x, y)) return {Action::Back, 0};
+    if (screen_.footer(Rescan).has(x, y)) {
       firstVisible_ = 0;
       keyboardIndex_ = firstSupported(0);
       return {Action::Scan, 0};
     }
-    if (Previous.has(x, y) && firstVisible_ >= VisibleNetworks) {
-      firstVisible_ -= VisibleNetworks;
-      if (keyboardIndex_ >= firstVisible_ + VisibleNetworks) {
+    if (screen_.footer(Previous).has(x, y) && firstVisible_ >= visibleNetworks()) {
+      firstVisible_ -= visibleNetworks();
+      if (keyboardIndex_ >= firstVisible_ + visibleNetworks()) {
         keyboardIndex_ = firstVisible_;
         skipUnsupported(true);
       }
       return {};
     }
-    if (Next.has(x, y) && firstVisible_ + VisibleNetworks < count) {
-      firstVisible_ += VisibleNetworks;
+    if (screen_.footer(Next).has(x, y) && firstVisible_ + visibleNetworks() < count) {
+      firstVisible_ += visibleNetworks();
       if (keyboardIndex_ < firstVisible_) {
         keyboardIndex_ = firstVisible_;
         skipUnsupported(true);
       }
       return {};
     }
-    for (unsigned row = 0; row < VisibleNetworks; ++row) {
+    for (unsigned row = 0; row < visibleNetworks(); ++row) {
       if (!listRow(row).has(x, y)) continue;
       const unsigned index = firstVisible_ + row;
       if (index >= count || !networks[index].supported) return {};
@@ -350,11 +357,11 @@ class WifiSettings {
   }
 
   Input tapPassword(int x, int y) {
-    if (Back.has(x, y)) {
+    if (screen_.footer(Back).has(x, y)) {
       clearPassword();
       return {Action::Back, selected};
     }
-    if (networks[selected].saved && Saved.has(x, y)) return {Action::UseSaved, selected};
+    if (networks[selected].saved && screen_.footer(Saved).has(x, y)) return {Action::UseSaved, selected};
     if (hitKey(x, y, symbolLayer_)) return {};
     if (wideKey(4, 8, 240).has(x, y)) {
       return passwordLength_ >= 8 ? Input{Action::Submit, selected} : Input{};
@@ -431,7 +438,7 @@ class WifiSettings {
       if (forward) ++keyboardIndex_;
       else if (keyboardIndex_) --keyboardIndex_;
     }
-    if (keyboardIndex_ >= firstVisible_ + VisibleNetworks) firstVisible_ = keyboardIndex_;
+    if (keyboardIndex_ >= firstVisible_ + visibleNetworks()) firstVisible_ = keyboardIndex_;
     if (keyboardIndex_ < firstVisible_) firstVisible_ = keyboardIndex_;
   }
 
@@ -450,8 +457,8 @@ class WifiSettings {
       if (networks[keyboardIndex_].supported) break;
     }
     if (keyboardIndex_ < firstVisible_) firstVisible_ = keyboardIndex_;
-    if (keyboardIndex_ >= firstVisible_ + VisibleNetworks)
-      firstVisible_ = keyboardIndex_ - VisibleNetworks + 1;
+    if (keyboardIndex_ >= firstVisible_ + visibleNetworks())
+      firstVisible_ = keyboardIndex_ - visibleNetworks() + 1;
   }
 
   static char hidAscii(uint8_t code, bool shift) {

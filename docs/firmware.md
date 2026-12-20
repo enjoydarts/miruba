@@ -1,4 +1,4 @@
-# M5Stack Tab5 firmware
+# Miruba firmware
 
 Miruba targets the Tab5 ESP32-P4 application processor. The standard build supports touch. The A164 build adds the optional M5Stack Unit Keyboard.
 
@@ -24,6 +24,33 @@ REPLACE_WITH_THE_PUBLIC_CA_PEM_BODY
 -----END CERTIFICATE-----
 )PEM";
 ```
+
+## reTerminal D1001 (development)
+
+A separate ESP-IDF 5.4.2 project builds the Seeed BSP and the shared application. The current configuration targets V1.0 with ESP32-P4 revision v1.3 and 32 MB flash. The connected board reported that silicon revision and flash size with esptool. V2.0 needs a separate ESP-IDF 5.5.5 or later profile, and runtime behavior remains pending hardware verification. Identify the physical board revision before selecting firmware. The independent dependency lock is [d1001.lock.json](../firmware/d1001.lock.json); the BSP stays at commit `5074d3b2f45626b261298e305aaf792036febc5a`.
+
+Install ESP-IDF v5.4.2 using Espressif's documented installation procedure, enable the ESP32-P4 target and source its export script. Then run from the repository root:
+
+```sh
+python -m pip install idf-component-manager==2.4.11
+make setup-fw-d1001
+make probe-d1001
+make fw-d1001
+```
+
+On a machine with Docker and the Tab5 toolchain, set `MIRUBA_D1001_DOCKER=1` before the commands to use the official pinned ESP-IDF image. For example, `MIRUBA_D1001_DOCKER=1 make verify-all` runs the full verification suite using separate build environments. The probe and product write to `build/D1001Probe` and `build/MirubaD1001` respectively. Successful builds include `build.log`, `manifest.json` and the IDF flash argument metadata. Use `D1001_REV=v1` for the detected board. V2.0 is rejected by this profile. The product uses the same application and generated protocol headers as Tab5, with a D1001-specific display and input platform. The battery level remains unknown until the board's battery hardware is supported.
+
+Use `make fw-tab5` and `make fw-tab5-a164` for the original firmware layouts. `make fw-all` builds every product, and `make verify-all` additionally runs the existing host and probe checks. A missing dependency or incomplete D1001 build returns a failure. The release process continues to package the established Tab5 variants.
+
+The D1001 is a development target. After a successful probe build and confirmation of the hardware revision, identify the USB serial port by comparing the connected-device lists. Preserve a verified factory restoration image for the actual hardware revision. For an authorized hardware test, use the same exported ESP-IDF environment and its generated flash layout:
+
+```sh
+idf.py -C firmware/D1001Probe -B build/D1001Probe -D SDKCONFIG="$PWD/build/D1001Probe/sdkconfig" -p "$PORT" flash monitor
+```
+
+For the product substitute `firmware/D1001` and `build/MirubaD1001` in the command. Keep the generated partition and bootloader files with the application. Existing NVS data and credentials need a device-specific backup before changing the flash layout. Use distinct device IDs and tokens for the two boards even when both use the same API endpoint. For shared live weather, authorize both device IDs with the documented `WEATHER_DEVICE_IDS` binding. For shared live traffic, keep `TRAFFIC_DEVICE_ID` as the legacy entry and add the other authorized device in `TRAFFIC_DEVICE_IDS`; all authorized devices share the same license settings, global provider budget and request intervals. The Tab5 USB provisioning protocol is retained. All D1001 hardware checks, including C6 wireless firmware compatibility, must be completed before distribution.
+
+Official references: [Seeed D1001 hardware guide](https://wiki.seeedstudio.com/getting_started_with_reterminal_d1001/), [BSP](https://github.com/Seeed-Studio/reTerminal-D1001/tree/5074d3b2f45626b261298e305aaf792036febc5a), [Arduino as an ESP-IDF component](https://docs.espressif.com/projects/arduino-esp32/en/latest/esp-idf_component.html).
 
 ## Back up the device
 
@@ -120,6 +147,64 @@ On-device setup supports visible personal WPA2 and WPA3 networks. The Tab5 verif
 To clear settings, open the USB provisioning window and run `python3 tools/provision.py --port "$PORT" --clear`. When prompted, hold the device's USB setup control for five seconds and release it. Revoke the old token on the server before handing the device to a new owner.
 
 For final validation on hardware, use the replay scenes to check manual selection, pinning, historical chart ranges, Wi-Fi recovery, TLS rejection, revoked credentials, and overnight brightness. Record results by hardware revision and repeat on the optional keyboard variant if used.
+
+## Rendering quality and diagnostics
+
+Miruba uses its existing LovyanGFX renderer on all three firmware builds. The
+market chart uses linear-light interpolation before RGB565 quantization, a
+screen-position-fixed 4×4 dither, antialiased lines and markers, and a reusable
+PSRAM plot cache (180 KiB on Tab5, 280 KiB on D1001). The cache key is the visible
+series length and exact close prices. Dates are drawn independently. If the
+plot cache cannot be allocated, the plot is drawn directly.
+
+Noto Sans JP grayscale coverage is rasterized offline at native sizes and
+stored in a checked-in compressed atlas. The atlas covers the numeric symbols
+at even sizes from 12 to 104 px, and the application's common Japanese and
+ASCII characters at 16, 20 and 24 px. Text uses the existing layout bounds,
+datum, clip and colors. Strings or sizes outside the atlas continue to use the
+existing IPA Gothic fonts, including arbitrary company names and locations.
+Small decoded glyphs and glyph lookups use fixed-capacity caches. The atlas is
+licensed under the [SIL Open Font License](licenses/NotoSansJP-OFL.txt).
+Ordinary builds require no font generation tools. To regenerate it with Pillow
+and the original variable Noto Sans JP TTF, use
+`python3 tools/generate-smooth-font.py --font /path/to/NotoSansJP.ttf`.
+
+The D1001 keeps its RGB565 scanout. Clock, loading spinner, battery and
+button updates can mark a dirty rectangle. The rotation-aware adapter aligns
+and packs those updates into a single reusable 64 KiB PSRAM buffer, falling
+back to contiguous full-width physical rows for larger updates. Full screen
+updates take precedence. Unchanged clock text avoids a redraw during replay
+and while waiting for NTP. Tab5 continues to draw directly through LovyanGFX.
+
+Open **端末情報** to compare the RGB565 gradient with its dithered version,
+alpha levels, an antialiased line, a circle and a board icon, and small Japanese
+and numeric text. The screen also reports the latest and peak redraw durations
+and chart cache hits. Send `RENDER_STATUS` over USB at 115200 baud to record
+cumulative rendering counts and durations in microseconds, chart cache bytes
+and hits/misses, glyph and decoded-mask cache hits/misses, and current/minimum
+internal heap and PSRAM. D1001 additionally reports copied pixels, transfers,
+and their cumulative duration, including rectangle packing. The transfer
+fields are zero on Tab5, where the direct panel adapter does not expose copy
+statistics. The response contains no provisioning data.
+
+Run the rendering regression checks as part of `make check-kit` and compile
+all three products with `make fw-all`. A repeatable host color-generation
+benchmark compares the optimized four-phase row generation against identical
+per-pixel interpolation and quantization. It excludes LCD I/O:
+
+```sh
+c++ -O2 -std=c++17 -Wall -Wextra -Werror tools/render-benchmark.cpp -o build/render-benchmark
+build/render-benchmark
+```
+
+For hardware validation, use the same replay scenes on Tab5 standard, Tab5
+A164 and D1001. Inspect the diagnostic patterns and prices at normal viewing
+distance, exercise 5/20/60-day charts and compare the information density,
+check touch and A164 key response, and record `RENDER_STATUS` before and after
+repeated redraws and extended operation. Verify that D1001 clock-only updates
+copy less than a full frame, that unchanged series produce cache hits, and
+that free memory remains stable. Visual quality and sustained runtime
+performance require measurements on the devices themselves.
 
 ## Traffic
 

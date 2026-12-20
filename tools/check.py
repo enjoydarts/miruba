@@ -96,7 +96,7 @@ assert core.endswith("3.2.10")
 assert pick_board({"boards":[{"name":"M5Tab5","fqbn":"m5stack:esp32:example"}]},core).endswith("example")
 print("Board resolution with synthetic metadata: OK")
 with tempfile.TemporaryDirectory() as d:
-    for name in ["selection","layout","network_recovery","traffic"]:
+    for name in ["selection","layout","network_recovery","traffic","render_quality","smooth_glyphs"]:
         out=str(pathlib.Path(d)/(name+"_test"))
         subprocess.run([os.getenv("CXX","c++"),"-std=c++17","-Wall","-Wextra","-Werror",str(ROOT/("tests/"+name+".cpp")),"-o",out],check=True)
         subprocess.run([out],check=True)

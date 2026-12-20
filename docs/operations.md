@@ -81,7 +81,7 @@ The configuration declares one live Cron at `* * * * *`, the dedicated D1 bindin
 
 ## Live weather configuration
 
-Weather replay uses synthetic data. For live weather, set `WEATHER_DEVICE_ID` to the Miruba device ID that should receive the forecast and `VISTINK_LOCATION_ORIGIN` to the HTTPS origin of your Vistink installation. Vistink must provide its authenticated `GET /v1/location` endpoint. Configure a dedicated read credential on Vistink and supply its matching bearer token to Miruba as the `VISTINK_LOCATION_READ_TOKEN` Workers Secret. Use a dedicated credential distinct from your Vistink device and location-write tokens.
+Weather replay uses synthetic data. For live weather, set `WEATHER_DEVICE_ID` to the Miruba device ID that should receive the forecast. Add other authorized IDs using a comma-separated `WEATHER_DEVICE_IDS` binding. These devices share the same configured Vistink location and its cached forecasts. Set `VISTINK_LOCATION_ORIGIN` to the HTTPS origin of your Vistink installation. Vistink must provide its authenticated `GET /v1/location` endpoint. Configure a dedicated read credential on Vistink and supply its matching bearer token to Miruba as the `VISTINK_LOCATION_READ_TOKEN` Workers Secret. Use a dedicated credential distinct from your Vistink device and location-write tokens.
 
 The Worker uses a position observed within the last 24 hours. It rounds latitude and longitude to two decimal places for Open-Meteo and uses three decimal places for HeartRails Geo API in Japan to look up the prefecture and municipality. It resolves the municipality against JMA's forecast area hierarchy. Operators with a fixed Japanese forecast region can set both `JMA_OFFICE_CODE` and `JMA_AREA_CODE` to explicitly select its JMA forecast. Leave these unset for a location that moves between regions. The authenticated weather response carries weather data, an optional locality, and the location observation time. Enable this integration only for a device authorized to display that location.
 
@@ -130,7 +130,8 @@ The E6 Nagareyama IC to Misato JCT inbound corridor is verified using an ordered
 | Setting | Default / required value |
 | --- | --- |
 | `TRAFFIC_ENABLED` | `false` |
-| `TRAFFIC_DEVICE_ID` | Empty; set the one authorized device ID |
+| `TRAFFIC_DEVICE_ID` | Empty; legacy single-device allowlist entry |
+| `TRAFFIC_DEVICE_IDS` | Optional comma-separated device IDs; may authorize additional devices under the same traffic license and global provider budget |
 | `TOMTOM_API_KEY` | Workers Secret, required only when live traffic is enabled |
 | `TRAFFIC_LICENSE_CONFIRMED` | `false`; confirm agreement and display conditions |
 | `TRAFFIC_ATTRIBUTION` | Empty; approved exact credit text (up to 256 UTF-8 bytes) |
